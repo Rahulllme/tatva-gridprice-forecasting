@@ -12,6 +12,24 @@ from sklearn.metrics import mean_absolute_error, r2_score, precision_recall_fsco
 from sklearn.model_selection import TimeSeriesSplit, ParameterGrid
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from plots import (
+    evaluate_price_buckets,
+    build_calibration_table,
+    plot_calibration_curve,
+    compute_rolling_metrics,
+    hard_switch_predictions,
+    cost_weighted_mae,
+    spike_weighted_penalty,
+    underprediction_penalty,
+    compute_daily_procurement_costs,
+    plot_cumulative_monetary_error,
+    compute_daily_aggregate_errors,
+    summarize_daily_aggregate_errors,
+    plot_daily_totals,
+    plot_regime_confusion_matrix,
+    plot_regime_distribution_over_time,
+    plot_spike_timeline,
+)
 
 try:
     import lightgbm as lgb
@@ -50,11 +68,18 @@ class Config:
     weight_multiplier: float
     debug_fold: int | None
     regime_quantile: float
+    regime_extreme_quantile: float
     regime_prob_threshold: float
     regime_min_samples: int
     regime_spike_weight: float
-    rolling_windows: list[int]
-    rolling_step: int | None
+    regime_strategy: str
+    regime_classes: int
+    compare_regime_strategies: bool
+    rolling_window_days: int
+    rolling_step_days: int
+    calibration_bins: int
+    spike_penalty_multiplier: float
+    underprediction_multiplier: float
 
 
 def parse_args() -> Config:
@@ -85,16 +110,26 @@ def parse_args() -> Config:
     parser.add_argument("--weight-multiplier", type=float, default=3.0)
     parser.add_argument("--debug-fold", type=int, default=None)
     parser.add_argument("--regime-quantile", type=float, default=0.9)
+    parser.add_argument("--regime-extreme-quantile", type=float, default=0.98)
     parser.add_argument("--regime-prob-threshold", type=float, default=0.3)
     parser.add_argument("--regime-min-samples", type=int, default=50)
     parser.add_argument("--regime-spike-weight", type=float, default=5.0)
-    parser.add_argument("--rolling-windows", default="672,2880")
-    parser.add_argument("--rolling-step", type=int, default=None)
+    parser.add_argument(
+        "--regime-strategy",
+        default="global",
+        choices=["global", "rolling", "daily", "zscore"],
+    )
+    parser.add_argument("--regime-classes", type=int, default=3)
+    parser.add_argument("--compare-regime-strategies", action="store_true")
+    parser.add_argument("--rolling-window-days", type=int, default=30)
+    parser.add_argument("--rolling-step-days", type=int, default=7)
+    parser.add_argument("--calibration-bins", type=int, default=10)
+    parser.add_argument("--spike-penalty-multiplier", type=float, default=2.0)
+    parser.add_argument("--underprediction-multiplier", type=float, default=2.0)
 
     args = parser.parse_args()
 
     weather_cols = [c.strip() for c in args.weather_cols.split(",") if c.strip()]
-    rolling_windows = [int(x) for x in args.rolling_windows.split(",") if x.strip()]
     return Config(
         input_csv=Path(args.input),
         output_dir=Path(args.output_dir),
@@ -118,11 +153,18 @@ def parse_args() -> Config:
         weight_multiplier=args.weight_multiplier,
         debug_fold=args.debug_fold,
         regime_quantile=args.regime_quantile,
+        regime_extreme_quantile=args.regime_extreme_quantile,
         regime_prob_threshold=args.regime_prob_threshold,
         regime_min_samples=args.regime_min_samples,
         regime_spike_weight=args.regime_spike_weight,
-        rolling_windows=rolling_windows,
-        rolling_step=args.rolling_step,
+        regime_strategy=args.regime_strategy,
+        regime_classes=args.regime_classes,
+        compare_regime_strategies=args.compare_regime_strategies,
+        rolling_window_days=args.rolling_window_days,
+        rolling_step_days=args.rolling_step_days,
+        calibration_bins=args.calibration_bins,
+        spike_penalty_multiplier=args.spike_penalty_multiplier,
+        underprediction_multiplier=args.underprediction_multiplier,
     )
 
 
@@ -339,157 +381,83 @@ def build_regime_classifier() -> Pipeline:
     )
 
 
-def compute_spike_labels(y_values: np.ndarray, quantile: float) -> tuple[float, np.ndarray]:
-    threshold = np.percentile(y_values, quantile * 100.0)
-    return threshold, (y_values > threshold).astype(int)
+
+def compute_dynamic_labels(
+    y_series: pd.Series,
+    datetime_series: pd.Series | None = None,
+    strategy: str = "global",
+    q_med: float = 0.90,
+    q_ext: float = 0.98,
+    classes: int = 3,
+    rolling_window_days: int = 30,
+    rolling_min_periods: int | None = None,
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    y_series = pd.Series(y_series.values, index=y_series.index)
+    prices = y_series.values
+    labels = np.zeros(len(prices), dtype=int)
+
+    def estimate_rows_per_day(series: pd.Series | None) -> int:
+        if series is None:
+            return 1
+        dt = pd.to_datetime(series)
+        diffs = dt.sort_values().diff().dropna()
+        if diffs.empty:
+            return 1
+        median = diffs.median()
+        if pd.isna(median) or median <= pd.Timedelta(0):
+            return 1
+        rows = int(round(pd.Timedelta(days=1) / median))
+        return max(1, rows)
+
+    rows_per_day = estimate_rows_per_day(datetime_series)
+    window_size = max(1, int(rolling_window_days * rows_per_day))
+    min_periods = (
+        rolling_min_periods
+        if rolling_min_periods is not None
+        else max(1, int(window_size * 0.25))
+    )
+
+    if strategy == "global":
+        tmed = np.percentile(prices, q_med * 100)
+        text = np.percentile(prices, q_ext * 100)
+        thresh_med = pd.Series(tmed, index=y_series.index)
+        thresh_ext = pd.Series(text, index=y_series.index)
+    elif strategy == "daily":
+        if datetime_series is None:
+            raise ValueError("datetime_series is required for daily thresholds")
+        dates = pd.to_datetime(datetime_series).dt.date
+        df = pd.DataFrame({"price": prices, "date": dates}, index=y_series.index)
+        thresh_med = df.groupby("date")["price"].transform(lambda s: s.quantile(q_med))
+        thresh_ext = df.groupby("date")["price"].transform(lambda s: s.quantile(q_ext))
+        tmed = thresh_med.values
+        text = thresh_ext.values
+    elif strategy == "rolling":
+        roll = y_series.rolling(window=window_size, min_periods=min_periods)
+        thresh_med = roll.quantile(q_med).bfill()
+        thresh_ext = roll.quantile(q_ext).bfill()
+        tmed = thresh_med.values
+        text = thresh_ext.values
+    elif strategy == "zscore":
+        roll = y_series.rolling(window=window_size, min_periods=min_periods)
+        mean_s = roll.mean().bfill()
+        std_s = roll.std().bfill()
+        thresh_med = mean_s + 1.28 * std_s
+        thresh_ext = mean_s + 2.05 * std_s
+        tmed = thresh_med.values
+        text = thresh_ext.values
+    else:
+        raise ValueError(f"Unknown regime strategy: {strategy}")
+
+    labels[prices > tmed] = 1
+    if classes > 2:
+        labels[prices > text] = 2
+
+    return pd.Series(labels, index=y_series.index), thresh_med, thresh_ext
+
 
 
 def blend_predictions(spike_prob: np.ndarray, normal_pred: np.ndarray, spike_pred: np.ndarray) -> np.ndarray:
     return (1.0 - spike_prob) * normal_pred + spike_prob * spike_pred
-
-
-def compute_spike_segments(y_values: np.ndarray) -> dict:
-    top_10_threshold = np.percentile(y_values, 90)
-    top_5_threshold = np.percentile(y_values, 95)
-    return {
-        "top_10": (y_values >= top_10_threshold, top_10_threshold),
-        "top_5": (y_values >= top_5_threshold, top_5_threshold),
-        "normal": (y_values < top_10_threshold, top_10_threshold),
-    }
-
-
-def compute_segment_metrics(y_true: np.ndarray, y_pred: np.ndarray, model_name: str) -> list[dict]:
-    segments = compute_spike_segments(y_true)
-    rows = []
-    for label, (mask, threshold) in segments.items():
-        if mask.sum() == 0:
-            rows.append(
-                {
-                    "model": model_name,
-                    "segment": label,
-                    "count": 0,
-                    "threshold": float(threshold),
-                    "mae": np.nan,
-                    "r2": np.nan,
-                    "smape": np.nan,
-                }
-            )
-            continue
-        metrics = evaluate_predictions(y_true[mask], y_pred[mask])
-        rows.append(
-            {
-                "model": model_name,
-                "segment": label,
-                "count": int(mask.sum()),
-                "threshold": float(threshold),
-                **metrics,
-            }
-        )
-    return rows
-
-
-def compute_calibration_curve(
-    spike_prob: np.ndarray,
-    y_true: np.ndarray,
-    spike_threshold: float,
-    n_bins: int = 10,
-) -> pd.DataFrame:
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    true_spike = (y_true > spike_threshold).astype(int)
-    rows = []
-    for idx in range(n_bins):
-        left = bins[idx]
-        right = bins[idx + 1]
-        mask = (spike_prob >= left) & (spike_prob < right)
-        if mask.sum() == 0:
-            rows.append(
-                {
-                    "bin_left": float(left),
-                    "bin_right": float(right),
-                    "mean_prob": np.nan,
-                    "actual_rate": np.nan,
-                    "count": 0,
-                }
-            )
-            continue
-        rows.append(
-            {
-                "bin_left": float(left),
-                "bin_right": float(right),
-                "mean_prob": float(np.mean(spike_prob[mask])),
-                "actual_rate": float(np.mean(true_spike[mask])),
-                "count": int(mask.sum()),
-            }
-        )
-    return pd.DataFrame(rows)
-
-
-def plot_calibration_curve(calibration_df: pd.DataFrame, output_path: Path) -> None:
-    plt.figure(figsize=(6, 6))
-    plt.plot([0, 1], [0, 1], linestyle="--", color="gray", label="Ideal")
-    plt.plot(calibration_df["mean_prob"], calibration_df["actual_rate"], marker="o")
-    plt.xlabel("Predicted spike probability")
-    plt.ylabel("Actual spike rate")
-    plt.title("Spike Probability Calibration")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(output_path)
-    plt.close()
-
-
-def rolling_window_metrics(
-    times: pd.Series,
-    y_true: np.ndarray,
-    preds_dict: dict,
-    window_sizes: list[int],
-    step_size: int | None = None,
-) -> pd.DataFrame:
-    rows = []
-    n = len(y_true)
-    for window in window_sizes:
-        if window <= 0:
-            continue
-        step = window if step_size is None else step_size
-        for start in range(0, n - window + 1, step):
-            end = start + window
-            window_times = times.iloc[start:end]
-            for model_name, preds in preds_dict.items():
-                metrics = evaluate_predictions(y_true[start:end], preds[start:end])
-                rows.append(
-                    {
-                        "model": model_name,
-                        "window": int(window),
-                        "start_time": window_times.iloc[0],
-                        "end_time": window_times.iloc[-1],
-                        **metrics,
-                    }
-                )
-    return pd.DataFrame(rows)
-
-
-def extract_logreg_importance(classifier: Pipeline, feature_cols: list) -> pd.DataFrame:
-    model = classifier.steps[-1][1]
-    coef = model.coef_.ravel()
-    return pd.DataFrame(
-        {
-            "feature": feature_cols,
-            "coefficient": coef,
-            "importance": np.abs(coef),
-        }
-    ).sort_values("importance", ascending=False)
-
-
-def extract_lgb_importance(model: object, feature_cols: list) -> pd.DataFrame | None:
-    if model is None:
-        return None
-    if hasattr(model, "feature_importances_"):
-        return pd.DataFrame(
-            {
-                "feature": feature_cols,
-                "importance": model.feature_importances_,
-            }
-        ).sort_values("importance", ascending=False)
-    return None
 
 
 def compute_regime_diagnostics(
@@ -499,7 +467,8 @@ def compute_regime_diagnostics(
     spike_threshold: float,
     prob_threshold: float,
 ) -> dict:
-    true_spike = (y_true > spike_threshold).astype(int)
+    threshold = np.asarray(spike_threshold)
+    true_spike = (y_true > threshold).astype(int)
     pred_spike = (spike_prob > prob_threshold).astype(int)
 
     precision, recall, f1, _ = precision_recall_fscore_support(
@@ -512,7 +481,6 @@ def compute_regime_diagnostics(
     spike_rate = float(true_spike.mean())
     pred_spike_rate = float(pred_spike.mean())
     spike_prob_mean = float(np.mean(spike_prob))
-    spike_prob_p50 = float(np.percentile(spike_prob, 50))
     spike_prob_p90 = float(np.percentile(spike_prob, 90))
     spike_prob_p99 = float(np.percentile(spike_prob, 99))
 
@@ -535,7 +503,6 @@ def compute_regime_diagnostics(
         "mae_spike": mae_spike,
         "mae_normal": mae_normal,
         "spike_prob_mean": spike_prob_mean,
-        "spike_prob_p50": spike_prob_p50,
         "spike_prob_p90": spike_prob_p90,
         "spike_prob_p99": spike_prob_p99,
     }
@@ -544,24 +511,43 @@ def compute_regime_diagnostics(
 def train_regime_models(
     X_train: pd.DataFrame,
     y_train: pd.Series,
+    datetime_series: pd.Series | None,
     backend: str,
     model_params: dict,
     use_log_target: bool,
     weight_quantile: float,
     weight_multiplier: float,
     regime_quantile: float,
+    regime_extreme_quantile: float,
     min_spike_samples: int,
     regime_spike_weight: float,
-) -> tuple[Pipeline, object, object, float, bool]:
-    threshold, spike_labels = compute_spike_labels(y_train.values, regime_quantile)
-    classifier = build_regime_classifier()
+    regime_strategy: str,
+    regime_classes: int,
+    rolling_window_days: int,
+) -> tuple[Pipeline, object, object, object, pd.Series, pd.Series, bool]:
+    spike_labels, thresh_med, thresh_ext = compute_dynamic_labels(
+        y_train,
+        datetime_series=datetime_series,
+        strategy=regime_strategy,
+        q_med=regime_quantile,
+        q_ext=regime_extreme_quantile,
+        classes=regime_classes,
+        rolling_window_days=rolling_window_days,
+    )
+    
+    classifier = Pipeline([
+        ("scaler", StandardScaler()),
+        ("clf", LogisticRegression(max_iter=1000, class_weight='balanced')),
+    ])
     classifier.fit(X_train, spike_labels)
 
     normal_mask = spike_labels == 0
-    spike_mask = spike_labels == 1
+    medium_mask = spike_labels == 1
+    extreme_mask = spike_labels == 2
 
     normal_model = build_gbm_model(backend, model_params)
-    spike_model = build_gbm_model(backend, model_params)
+    medium_model = build_gbm_model(backend, model_params)
+    extreme_model = build_gbm_model(backend, model_params)
     global_model = build_gbm_model(backend, model_params)
 
     def fit_subset(
@@ -570,6 +556,8 @@ def train_regime_models(
         y_sub: pd.Series,
         weights_override: np.ndarray | None = None,
     ) -> None:
+        if len(y_sub) == 0:
+            return
         y_trans = pd.Series(
             transform_target(y_sub.values, use_log_target),
             index=y_sub.index,
@@ -591,57 +579,64 @@ def train_regime_models(
     )
     fit_subset(global_model, X_train, y_train, global_weights)
 
-    if normal_mask.sum() == 0:
+    if normal_mask.sum() < min_spike_samples:
         normal_model = global_model
     else:
         fit_subset(normal_model, X_train[normal_mask], y_train[normal_mask])
 
     spike_fallback = False
-    if spike_mask.sum() < min_spike_samples:
-        normal_model = global_model
-        spike_model = global_model
+    if medium_mask.sum() < min_spike_samples:
+        medium_model = normal_model
         spike_fallback = True
     else:
-        spike_weights = np.where(spike_labels == 1, regime_spike_weight, 1.0)
-        fit_subset(spike_model, X_train, y_train, spike_weights)
+        med_weights = np.where(medium_mask, regime_spike_weight, 1.0)
+        fit_subset(medium_model, X_train, y_train, med_weights)
+        
+    if extreme_mask.sum() < min_spike_samples:
+        extreme_model = medium_model
+    else:
+        ext_weights = np.where(extreme_mask, regime_spike_weight * 2.0, 1.0)
+        fit_subset(extreme_model, X_train, y_train, ext_weights)
 
-    return classifier, normal_model, spike_model, threshold, spike_fallback
+    return (
+        classifier,
+        normal_model,
+        medium_model,
+        extreme_model,
+        thresh_med,
+        thresh_ext,
+        spike_fallback,
+    )
 
 
 def predict_regime(
     X: pd.DataFrame,
     classifier: Pipeline,
     normal_model: object,
-    spike_model: object,
+    medium_model: object,
+    extreme_model: object,
     prob_threshold: float,
     use_log_target: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    pred_blend, _, spike_prob, use_spike, _, _ = predict_regime_components(
-        X,
-        classifier,
-        normal_model,
-        spike_model,
-        prob_threshold,
-        use_log_target,
-    )
-    return pred_blend, spike_prob, use_spike
-
-
-def predict_regime_components(
-    X: pd.DataFrame,
-    classifier: Pipeline,
-    normal_model: object,
-    spike_model: object,
-    prob_threshold: float,
-    use_log_target: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    spike_prob = classifier.predict_proba(X)[:, 1]
+    probs = classifier.predict_proba(X)
+    
     pred_normal = inverse_transform_target(normal_model.predict(X), use_log_target)
-    pred_spike = inverse_transform_target(spike_model.predict(X), use_log_target)
-    pred_blend = blend_predictions(spike_prob, pred_normal, pred_spike)
-    pred_hard = np.where(spike_prob > prob_threshold, pred_spike, pred_normal)
+    pred_medium = inverse_transform_target(medium_model.predict(X), use_log_target)
+    pred_extreme = inverse_transform_target(extreme_model.predict(X), use_log_target)
+    
+    preds = np.zeros_like(pred_normal)
+    if probs.shape[1] == 1:
+        preds = pred_normal
+        spike_prob = np.zeros_like(pred_normal)
+    elif probs.shape[1] == 2:
+        spike_prob = probs[:, 1]
+        preds = (1.0 - spike_prob) * pred_normal + spike_prob * pred_medium
+    else:
+        spike_prob = probs[:, 1] + probs[:, 2] # probability of any spike
+        preds = probs[:, 0] * pred_normal + probs[:, 1] * pred_medium + probs[:, 2] * pred_extreme
+        
     use_spike = spike_prob > prob_threshold
-    return pred_blend, pred_hard, spike_prob, use_spike, pred_normal, pred_spike
+    return preds, spike_prob, use_spike
 
 
 def time_series_cv_metrics(
@@ -653,7 +648,7 @@ def time_series_cv_metrics(
     use_log_target: bool,
     weight_quantile: float,
     weight_multiplier: float,
-    debug_fold: int | None,
+    debug_fold: int | None = None,
 ) -> pd.DataFrame:
     tscv = TimeSeriesSplit(n_splits=n_splits)
     rows = []
@@ -689,6 +684,7 @@ def time_series_cv_metrics(
 def time_series_cv_regime_metrics(
     X: pd.DataFrame,
     y: pd.Series,
+    timestamps: pd.Series,
     backend: str,
     model_params: dict,
     n_splits: int,
@@ -696,11 +692,15 @@ def time_series_cv_regime_metrics(
     weight_quantile: float,
     weight_multiplier: float,
     regime_quantile: float,
+    regime_extreme_quantile: float,
     regime_prob_threshold: float,
     regime_min_samples: int,
     regime_spike_weight: float,
-    debug_fold: int | None,
-) -> pd.DataFrame:
+    regime_strategy: str,
+    regime_classes: int,
+    rolling_window_days: int,
+    debug_fold: int | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     tscv = TimeSeriesSplit(n_splits=n_splits)
     rows = []
     diag_rows = []
@@ -710,42 +710,52 @@ def time_series_cv_regime_metrics(
         X_val = X.iloc[val_idx]
         y_val = y.iloc[val_idx]
 
-        classifier, normal_model, spike_model, threshold, spike_fallback = train_regime_models(
+        classifier, normal_model, medium_model, extreme_model, thresh_med, thresh_ext, spike_fallback = train_regime_models(
             X_train,
             y_train,
+            timestamps.iloc[train_idx],
             backend,
             model_params,
             use_log_target,
             weight_quantile,
             weight_multiplier,
             regime_quantile,
+            regime_extreme_quantile,
             regime_min_samples,
             regime_spike_weight,
+            regime_strategy,
+            regime_classes,
+            rolling_window_days,
         )
 
-        pred_blend, pred_hard, spike_prob, use_spike, _, _ = predict_regime_components(
+        preds, spike_prob, use_spike = predict_regime(
             X_val,
             classifier,
             normal_model,
-            spike_model,
+            medium_model,
+            extreme_model,
             regime_prob_threshold,
             use_log_target,
         )
-        metrics_blend = evaluate_predictions(y_val.values, pred_blend)
-        metrics_blend["fold"] = fold
-        metrics_blend["model"] = "Regime"
-        rows.append(metrics_blend)
+        metrics = evaluate_predictions(y_val.values, preds)
+        metrics["fold"] = fold
+        metrics["model"] = "Regime"
+        rows.append(metrics)
 
-        metrics_hard = evaluate_predictions(y_val.values, pred_hard)
-        metrics_hard["fold"] = fold
-        metrics_hard["model"] = "RegimeHard"
-        rows.append(metrics_hard)
-
+        _, thresh_med_val, _ = compute_dynamic_labels(
+            y_val,
+            datetime_series=timestamps.iloc[val_idx],
+            strategy=regime_strategy,
+            q_med=regime_quantile,
+            q_ext=regime_extreme_quantile,
+            classes=regime_classes,
+            rolling_window_days=rolling_window_days,
+        )
         diag = compute_regime_diagnostics(
             y_val.values,
-            pred_blend,
+            preds,
             spike_prob,
-            threshold,
+            thresh_med_val.values,
             regime_prob_threshold,
         )
         diag["fold"] = fold
@@ -912,6 +922,131 @@ def plot_results(
         plt.close(fig)
 
 
+def run_regime_strategy_comparison(
+    output_dir: Path,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    train_times: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+    test_times: pd.Series,
+    backend: str,
+    model_params: dict,
+    use_log_target: bool,
+    weight_quantile: float,
+    weight_multiplier: float,
+    regime_quantile: float,
+    regime_extreme_quantile: float,
+    regime_min_samples: int,
+    regime_spike_weight: float,
+    regime_classes: int,
+    rolling_window_days: int,
+) -> pd.DataFrame:
+    strategies = ["global", "rolling", "daily", "zscore"]
+    label_names = ["Normal", "Spike"] if regime_classes == 2 else ["Normal", "Medium", "Extreme"]
+    rows = []
+
+    for strategy in strategies:
+        (
+            clf,
+            normal_model,
+            medium_model,
+            extreme_model,
+            _,
+            _,
+            fallback,
+        ) = train_regime_models(
+            X_train,
+            y_train,
+            train_times,
+            backend,
+            model_params,
+            use_log_target,
+            weight_quantile,
+            weight_multiplier,
+            regime_quantile,
+            regime_extreme_quantile,
+            regime_min_samples,
+            regime_spike_weight,
+            strategy,
+            regime_classes,
+            rolling_window_days,
+        )
+        preds, spike_prob, _ = predict_regime(
+            X_test,
+            clf,
+            normal_model,
+            medium_model,
+            extreme_model,
+            prob_threshold=0.0,
+            use_log_target=use_log_target,
+        )
+        true_labels, thresh_med, thresh_ext = compute_dynamic_labels(
+            y_test,
+            datetime_series=test_times,
+            strategy=strategy,
+            q_med=regime_quantile,
+            q_ext=regime_extreme_quantile,
+            classes=regime_classes,
+            rolling_window_days=rolling_window_days,
+        )
+        pred_labels = clf.predict(X_test)
+
+        metrics = evaluate_predictions(y_test.values, preds)
+        metrics.update(
+            {
+                "strategy": strategy,
+                "spike_rate": float((true_labels.values > 0).mean()),
+                "pred_spike_rate": float((pred_labels > 0).mean()),
+                "extreme_rate": float((true_labels.values == 2).mean())
+                if regime_classes > 2
+                else 0.0,
+                "pred_extreme_rate": float((pred_labels == 2).mean())
+                if regime_classes > 2
+                else 0.0,
+                "spike_prob_mean": float(np.mean(spike_prob)),
+                "spike_fallback": bool(fallback),
+            }
+        )
+        rows.append(metrics)
+
+        strat_dir = output_dir / f"regime_strategy_{strategy}"
+        plot_regime_confusion_matrix(
+            strat_dir,
+            true_labels.values,
+            pred_labels,
+            label_names=label_names,
+            filename="confusion_matrix.png",
+        )
+        plot_regime_distribution_over_time(
+            strat_dir,
+            test_times,
+            true_labels.values,
+            label_names=label_names,
+            filename="distribution_over_time.png",
+        )
+        plot_spike_timeline(
+            strat_dir,
+            test_times,
+            y_test.values,
+            true_labels.values,
+            thresh_med.values,
+            thresh_ext.values,
+            filename="spike_timeline_true.png",
+        )
+        plot_spike_timeline(
+            strat_dir,
+            test_times,
+            y_test.values,
+            pred_labels,
+            thresh_med.values,
+            thresh_ext.values,
+            filename="spike_timeline_pred.png",
+        )
+
+    return pd.DataFrame(rows)
+
+
 def run_pipeline(config: Config) -> None:
     df = pd.read_csv(config.input_csv)
     df, feature_cols = feature_engineering(
@@ -925,6 +1060,9 @@ def run_pipeline(config: Config) -> None:
     )
 
     train_df, test_df = time_train_test_split(df, config.test_size)
+
+    output_dir = config.output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     X_train = train_df[feature_cols]
     y_train = train_df[config.price_col]
@@ -960,6 +1098,7 @@ def run_pipeline(config: Config) -> None:
         else {}
     )
     gbm_model = build_gbm_model(gbm_backend, gbm_params)
+    gbm_model_unweighted = build_gbm_model(gbm_backend, gbm_params)
     cv_gbm = time_series_cv_metrics(
         gbm_model,
         X_train,
@@ -987,6 +1126,7 @@ def run_pipeline(config: Config) -> None:
     cv_regime, regime_diag_cv = time_series_cv_regime_metrics(
         X_train,
         y_train,
+        train_df[config.datetime_col],
         gbm_backend,
         gbm_params,
         config.n_splits,
@@ -994,9 +1134,13 @@ def run_pipeline(config: Config) -> None:
         config.weight_quantile,
         config.weight_multiplier,
         config.regime_quantile,
+        config.regime_extreme_quantile,
         config.regime_prob_threshold,
         config.regime_min_samples,
         config.regime_spike_weight,
+        config.regime_strategy,
+        config.regime_classes,
+        config.rolling_window_days,
         config.debug_fold,
     )
 
@@ -1011,13 +1155,19 @@ def run_pipeline(config: Config) -> None:
     )
     fit_with_weights(huber_model, X_train, y_train_trans, weights)
     fit_with_weights(gbm_model, X_train, y_train_trans, weights)
+    gbm_model_unweighted.fit(X_train, y_train_trans)
 
     preds_huber = inverse_transform_target(huber_model.predict(X_test), config.use_log_target)
     preds_gbm = inverse_transform_target(gbm_model.predict(X_test), config.use_log_target)
+    preds_gbm_unweighted = inverse_transform_target(
+        gbm_model_unweighted.predict(X_test),
+        config.use_log_target,
+    )
 
     preds = {
         "Huber": preds_huber,
         "GBM": preds_gbm,
+        "GBM_Unweighted": preds_gbm_unweighted,
     }
 
     hybrid_preds = None
@@ -1033,34 +1183,99 @@ def run_pipeline(config: Config) -> None:
         )
         preds["Hybrid"] = hybrid_preds
 
-    classifier, normal_model, spike_model, regime_threshold, regime_fallback = train_regime_models(
+    (
+        classifier,
+        normal_model,
+        medium_model,
+        extreme_model,
+        _,
+        _,
+        regime_fallback,
+    ) = train_regime_models(
         X_train,
         y_train,
+        train_df[config.datetime_col],
         gbm_backend,
         gbm_params,
         config.use_log_target,
         config.weight_quantile,
         config.weight_multiplier,
         config.regime_quantile,
+        config.regime_extreme_quantile,
         config.regime_min_samples,
         config.regime_spike_weight,
+        config.regime_strategy,
+        config.regime_classes,
+        config.rolling_window_days,
     )
-    regime_preds, regime_pred_hard, regime_prob, regime_use_spike, _, _ = predict_regime_components(
+    regime_preds, regime_prob, regime_use_spike = predict_regime(
         X_test,
         classifier,
         normal_model,
-        spike_model,
+        medium_model,
+        extreme_model,
         config.regime_prob_threshold,
         config.use_log_target,
     )
     preds["Regime"] = regime_preds
-    preds["RegimeHard"] = regime_pred_hard
+    pred_normal = inverse_transform_target(normal_model.predict(X_test), config.use_log_target)
+    pred_medium = inverse_transform_target(medium_model.predict(X_test), config.use_log_target)
+    pred_extreme = inverse_transform_target(extreme_model.predict(X_test), config.use_log_target)
+    regime_label_pred = classifier.predict(X_test)
+    regime_hard_preds = np.select(
+        [regime_label_pred == 0, regime_label_pred == 1, regime_label_pred == 2],
+        [pred_normal, pred_medium, pred_extreme],
+        default=pred_normal,
+    )
+    preds["Regime_Hard"] = regime_hard_preds
+    regime_label_true, regime_thresh_med, regime_thresh_ext = compute_dynamic_labels(
+        y_test,
+        datetime_series=test_df[config.datetime_col],
+        strategy=config.regime_strategy,
+        q_med=config.regime_quantile,
+        q_ext=config.regime_extreme_quantile,
+        classes=config.regime_classes,
+        rolling_window_days=config.rolling_window_days,
+    )
     regime_holdout_diag = compute_regime_diagnostics(
         y_test.values,
         regime_preds,
         regime_prob,
-        regime_threshold,
+        regime_thresh_med.values,
         config.regime_prob_threshold,
+    )
+    label_names = ["Normal", "Spike"] if config.regime_classes == 2 else ["Normal", "Medium", "Extreme"]
+    plot_regime_confusion_matrix(
+        output_dir,
+        regime_label_true.values,
+        regime_label_pred,
+        label_names=label_names,
+        filename=f"regime_confusion_matrix_{config.regime_strategy}.png",
+    )
+    plot_regime_distribution_over_time(
+        output_dir,
+        test_df[config.datetime_col],
+        regime_label_true.values,
+        label_names=label_names,
+        filename=f"regime_distribution_{config.regime_strategy}.png",
+    )
+    plot_spike_timeline(
+        output_dir,
+        test_df[config.datetime_col],
+        y_test.values,
+        regime_label_true.values,
+        regime_thresh_med.values,
+        regime_thresh_ext.values,
+        filename=f"spike_timeline_true_{config.regime_strategy}.png",
+    )
+    plot_spike_timeline(
+        output_dir,
+        test_df[config.datetime_col],
+        y_test.values,
+        regime_label_pred,
+        regime_thresh_med.values,
+        regime_thresh_ext.values,
+        filename=f"spike_timeline_pred_{config.regime_strategy}.png",
     )
 
     quantile_models = train_quantile_models(
@@ -1083,83 +1298,22 @@ def run_pipeline(config: Config) -> None:
         metrics["dataset"] = "holdout"
         holdout_rows.append(metrics)
 
-    segment_rows = []
-    for name, series in preds.items():
-        segment_rows.extend(compute_segment_metrics(y_test.values, series, name))
-    segment_df = pd.DataFrame(segment_rows)
-
-    calibration_df = compute_calibration_curve(
-        regime_prob,
-        y_test.values,
-        regime_threshold,
-    )
-
-    threshold_eval_rows = []
-    threshold_diag_rows = []
-    for quantile in [0.85, 0.9, 0.95]:
-        classifier_q, normal_model_q, spike_model_q, threshold_q, spike_fallback_q = (
-            train_regime_models(
-                X_train,
-                y_train,
-                gbm_backend,
-                gbm_params,
-                config.use_log_target,
-                config.weight_quantile,
-                config.weight_multiplier,
-                quantile,
-                config.regime_min_samples,
-                config.regime_spike_weight,
-            )
-        )
-        pred_blend_q, pred_hard_q, prob_q, _, _, _ = predict_regime_components(
-            X_test,
-            classifier_q,
-            normal_model_q,
-            spike_model_q,
-            config.regime_prob_threshold,
-            config.use_log_target,
-        )
-        metrics_blend = evaluate_predictions(y_test.values, pred_blend_q)
-        metrics_blend.update({"model": "Regime", "regime_quantile": quantile})
-        threshold_eval_rows.append(metrics_blend)
-
-        metrics_hard = evaluate_predictions(y_test.values, pred_hard_q)
-        metrics_hard.update({"model": "RegimeHard", "regime_quantile": quantile})
-        threshold_eval_rows.append(metrics_hard)
-
-        diag = compute_regime_diagnostics(
-            y_test.values,
-            pred_blend_q,
-            prob_q,
-            threshold_q,
-            config.regime_prob_threshold,
-        )
-        diag.update({"regime_quantile": quantile, "spike_fallback": spike_fallback_q})
-        threshold_diag_rows.append(diag)
-
-    threshold_eval_df = pd.DataFrame(threshold_eval_rows)
-    threshold_diag_df = pd.DataFrame(threshold_diag_rows)
-
-    cv_metrics_all = pd.concat([cv_huber, cv_gbm, cv_p50, cv_regime], ignore_index=True)
     cv_summary = []
-    for name, group in cv_metrics_all.groupby("model"):
+    for name, cv_df in [("Huber", cv_huber), ("GBM", cv_gbm), ("P50", cv_p50), ("Regime", cv_regime)]:
         cv_summary.append(
             {
                 "model": name,
                 "dataset": "cv_mean",
-                "mae": group["mae"].mean(),
-                "r2": group["r2"].mean(),
-                "smape": group["smape"].mean(),
-                "mae_std": group["mae"].std(),
-                "r2_std": group["r2"].std(),
-                "smape_std": group["smape"].std(),
+                "mae": cv_df["mae"].mean(),
+                "r2": cv_df["r2"].mean(),
+                "smape": cv_df["smape"].mean(),
+                "mae_std": cv_df["mae"].std(),
+                "r2_std": cv_df["r2"].std(),
+                "smape_std": cv_df["smape"].std(),
             }
         )
 
     comparison_table = pd.DataFrame(cv_summary + holdout_rows)
-
-    output_dir = config.output_dir
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     cv_huber.to_csv(output_dir / "cv_metrics_huber.csv", index=False)
     cv_gbm.to_csv(output_dir / "cv_metrics_gbm.csv", index=False)
@@ -1172,11 +1326,86 @@ def run_pipeline(config: Config) -> None:
         output_dir / "regime_diagnostics_holdout.csv",
         index=False,
     )
-    segment_df.to_csv(output_dir / "segment_metrics_holdout.csv", index=False)
-    calibration_df.to_csv(output_dir / "regime_calibration.csv", index=False)
-    plot_calibration_curve(calibration_df, output_dir / "regime_calibration.png")
-    threshold_eval_df.to_csv(output_dir / "regime_threshold_eval.csv", index=False)
-    threshold_diag_df.to_csv(output_dir / "regime_threshold_diag.csv", index=False)
+
+    # Bucketed evaluation on holdout
+    q90 = float(np.percentile(y_test.values, 90))
+    q95 = float(np.percentile(y_test.values, 95))
+    bucket_rows = []
+    for name, series in preds.items():
+        rows = evaluate_price_buckets(y_test.values, series, q90, q95)
+        for row in rows:
+            row["model"] = name
+            row["dataset"] = "holdout"
+            bucket_rows.append(row)
+    pd.DataFrame(bucket_rows).to_csv(output_dir / "price_bucket_metrics.csv", index=False)
+
+    # Regime threshold sweep on holdout
+    sweep_rows = []
+    sweep_diag_rows = []
+    for rq in [0.85, 0.9, 0.95]:
+        (
+            clf_s,
+            norm_s,
+            med_s,
+            ext_s,
+            thresh_med_s,
+            _,
+            fallback_s,
+        ) = train_regime_models(
+            X_train,
+            y_train,
+            train_df[config.datetime_col],
+            gbm_backend,
+            gbm_params,
+            config.use_log_target,
+            config.weight_quantile,
+            config.weight_multiplier,
+            rq,
+            config.regime_extreme_quantile,
+            config.regime_min_samples,
+            config.regime_spike_weight,
+            config.regime_strategy,
+            config.regime_classes,
+            config.rolling_window_days,
+        )
+        preds_s, prob_s, _ = predict_regime(
+            X_test,
+            clf_s,
+            norm_s,
+            med_s,
+            ext_s,
+            config.regime_prob_threshold,
+            config.use_log_target,
+        )
+        metrics = evaluate_predictions(y_test.values, preds_s)
+        metrics.update(
+            {
+                "regime_quantile": rq,
+                "regime_strategy": config.regime_strategy,
+                "model": "Regime_Soft",
+            }
+        )
+        sweep_rows.append(metrics)
+        diag = compute_regime_diagnostics(
+            y_test.values,
+            preds_s,
+            prob_s,
+            thresh_med_s.values,
+            config.regime_prob_threshold,
+        )
+        diag.update(
+            {
+                "regime_quantile": rq,
+                "regime_strategy": config.regime_strategy,
+                "spike_fallback": fallback_s,
+            }
+        )
+        sweep_diag_rows.append(diag)
+    pd.DataFrame(sweep_rows).to_csv(output_dir / "regime_threshold_sweep.csv", index=False)
+    pd.DataFrame(sweep_diag_rows).to_csv(
+        output_dir / "regime_threshold_sweep_diagnostics.csv",
+        index=False,
+    )
 
     pred_df = pd.DataFrame(
         {
@@ -1184,12 +1413,17 @@ def run_pipeline(config: Config) -> None:
             "actual": y_test.values,
             "pred_huber": preds_huber,
             "pred_gbm": preds_gbm,
+            "pred_gbm_unweighted": preds_gbm_unweighted,
             "pred_p50": p50,
             "pred_p90": p90,
             "pred_regime": regime_preds,
-            "pred_regime_hard": regime_pred_hard,
+            "pred_regime_hard": regime_hard_preds,
             "regime_spike_prob": regime_prob,
             "regime_use_spike": regime_use_spike.astype(int),
+            "regime_label_true": regime_label_true.values,
+            "regime_label_pred": regime_label_pred,
+            "regime_threshold_med": regime_thresh_med.values,
+            "regime_threshold_ext": regime_thresh_ext.values,
         }
     )
     if hybrid_preds is not None:
@@ -1197,14 +1431,165 @@ def run_pipeline(config: Config) -> None:
 
     pred_df.to_csv(output_dir / "predictions.csv", index=False)
 
-    rolling_df = rolling_window_metrics(
-        test_df[config.datetime_col],
-        y_test.values,
-        {k: v for k, v in preds.items() if k != "P90"},
-        config.rolling_windows,
-        config.rolling_step,
+    model_cols = [
+        "pred_huber",
+        "pred_gbm",
+        "pred_gbm_unweighted",
+        "pred_p50",
+        "pred_p90",
+        "pred_regime",
+        "pred_regime_hard",
+    ]
+    if hybrid_preds is not None:
+        model_cols.append("pred_hybrid")
+
+    pricing_rows = []
+    for name, series in preds.items():
+        metrics = evaluate_predictions(y_test.values, series)
+        pricing_rows.append(
+            {
+                "model": name,
+                "mae": metrics["mae"],
+                "smape": metrics["smape"],
+                "cost_weighted_error": cost_weighted_mae(y_test.values, series),
+                "spike_weighted_penalty": spike_weighted_penalty(
+                    y_test.values,
+                    series,
+                    spike_quantile=0.9,
+                    spike_multiplier=config.spike_penalty_multiplier,
+                ),
+                "underprediction_penalty": underprediction_penalty(
+                    y_test.values,
+                    series,
+                    spike_quantile=0.9,
+                    underprediction_multiplier=config.underprediction_multiplier,
+                ),
+            }
+        )
+    pricing_df = pd.DataFrame(pricing_rows)
+    pricing_df[["model", "mae", "smape", "cost_weighted_error"]].to_csv(
+        output_dir / "pricing_comparison_table.csv",
+        index=False,
     )
-    rolling_df.to_csv(output_dir / "rolling_metrics_holdout.csv", index=False)
+    pricing_df.to_csv(output_dir / "pricing_metrics.csv", index=False)
+
+    daily_cost_df = compute_daily_procurement_costs(
+        pred_df,
+        config.datetime_col,
+        "actual",
+        model_cols,
+    )
+    daily_cost_df.to_csv(output_dir / "daily_procurement_cost.csv", index=False)
+    plot_cumulative_monetary_error(output_dir, daily_cost_df)
+
+    daily_agg_df = compute_daily_aggregate_errors(
+        pred_df,
+        config.datetime_col,
+        "actual",
+        model_cols,
+    )
+    daily_agg_df.to_csv(output_dir / "daily_aggregate_errors.csv", index=False)
+    daily_agg_summary = summarize_daily_aggregate_errors(daily_agg_df)
+    daily_agg_summary.to_csv(output_dir / "daily_aggregate_summary.csv", index=False)
+    plot_daily_totals(output_dir, daily_agg_df)
+
+    model_to_col = {
+        "Huber": "pred_huber",
+        "GBM": "pred_gbm",
+        "GBM_Unweighted": "pred_gbm_unweighted",
+        "P50": "pred_p50",
+        "Regime": "pred_regime",
+        "Regime_Hard": "pred_regime_hard",
+    }
+    if hybrid_preds is not None:
+        model_to_col["Hybrid"] = "pred_hybrid"
+
+    daily_compare_rows = []
+    for name, series in preds.items():
+        metrics = evaluate_predictions(y_test.values, series)
+        model_col = model_to_col.get(name)
+        daily_error = np.nan
+        if model_col is not None:
+            match = daily_agg_summary.loc[daily_agg_summary["model"] == model_col, "mean_daily_aggregate_error"]
+            if not match.empty:
+                daily_error = float(match.iloc[0])
+        daily_compare_rows.append(
+            {
+                "model": name,
+                "mae": metrics["mae"],
+                "smape": metrics["smape"],
+                "daily_aggregate_error": daily_error,
+            }
+        )
+    pd.DataFrame(daily_compare_rows).to_csv(
+        output_dir / "daily_aggregate_comparison_table.csv",
+        index=False,
+    )
+
+    # Calibration output
+    true_spike = (regime_label_true.values > 0).astype(int)
+    calib_df = build_calibration_table(regime_prob, true_spike, config.calibration_bins)
+    calib_df.to_csv(output_dir / "calibration_curve.csv", index=False)
+    plot_calibration_curve(output_dir, calib_df)
+
+    # Rolling-window evaluation
+    rolling_df = compute_rolling_metrics(
+        pred_df,
+        config.datetime_col,
+        model_cols,
+        config.rolling_window_days,
+        config.rolling_step_days,
+    )
+    rolling_df.to_csv(output_dir / "rolling_metrics.csv", index=False)
+
+    if config.compare_regime_strategies:
+        comparison_df = run_regime_strategy_comparison(
+            output_dir,
+            X_train,
+            y_train,
+            train_df[config.datetime_col],
+            X_test,
+            y_test,
+            test_df[config.datetime_col],
+            gbm_backend,
+            gbm_params,
+            config.use_log_target,
+            config.weight_quantile,
+            config.weight_multiplier,
+            config.regime_quantile,
+            config.regime_extreme_quantile,
+            config.regime_min_samples,
+            config.regime_spike_weight,
+            config.regime_classes,
+            config.rolling_window_days,
+        )
+        comparison_df.to_csv(output_dir / "regime_strategy_comparison.csv", index=False)
+
+    # Feature importances
+    clf = classifier.named_steps["logreg"]
+    coef = np.atleast_2d(clf.coef_)
+    clf_imp = pd.DataFrame({"feature": feature_cols})
+    for idx in range(coef.shape[0]):
+        clf_imp[f"class_{idx}_coef"] = coef[idx]
+    clf_imp["abs_mean_coef"] = np.mean(np.abs(coef), axis=0)
+    clf_imp = clf_imp.sort_values("abs_mean_coef", ascending=False)
+    clf_imp.to_csv(output_dir / "feature_importance_regime_classifier.csv", index=False)
+
+    for name, model in [
+        ("normal", normal_model),
+        ("medium", medium_model),
+        ("extreme", extreme_model),
+    ]:
+        if hasattr(model, "feature_importances_"):
+            pd.DataFrame(
+                {
+                    "feature": feature_cols,
+                    "importance": model.feature_importances_,
+                }
+            ).sort_values("importance", ascending=False).to_csv(
+                output_dir / f"feature_importance_regime_{name}_model.csv",
+                index=False,
+            )
 
     plot_results(
         output_dir,
@@ -1221,19 +1606,6 @@ def run_pipeline(config: Config) -> None:
     print("Regime spike usage:", int(regime_use_spike.sum()))
     print("Regime spike fallback:", bool(regime_fallback))
     print("Regime holdout diagnostics:", regime_holdout_diag)
-
-    classifier_importance = extract_logreg_importance(classifier, feature_cols)
-    classifier_importance.to_csv(
-        output_dir / "regime_classifier_importance.csv",
-        index=False,
-    )
-
-    spike_importance = extract_lgb_importance(spike_model, feature_cols)
-    if spike_importance is not None:
-        spike_importance.to_csv(
-            output_dir / "regime_spike_model_importance.csv",
-            index=False,
-        )
 
 
 if __name__ == "__main__":

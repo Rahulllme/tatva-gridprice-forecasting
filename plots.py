@@ -6,7 +6,12 @@ import pandas as pd
 import matplotlib.pyplot as plt
 
 from sklearn.linear_model import HuberRegressor, LogisticRegression, QuantileRegressor
-from sklearn.metrics import mean_absolute_error, r2_score, precision_recall_fscore_support
+from sklearn.metrics import (
+    confusion_matrix,
+    mean_absolute_error,
+    r2_score,
+    precision_recall_fscore_support,
+)
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -171,142 +176,6 @@ def blend_predictions(spike_prob, normal_pred, spike_pred):
     return (1.0 - spike_prob) * normal_pred + spike_prob * spike_pred
 
 
-def compute_spike_segments(y_values):
-    top_10_threshold = np.percentile(y_values, 90)
-    top_5_threshold = np.percentile(y_values, 95)
-    return {
-        "top_10": (y_values >= top_10_threshold, top_10_threshold),
-        "top_5": (y_values >= top_5_threshold, top_5_threshold),
-        "normal": (y_values < top_10_threshold, top_10_threshold),
-    }
-
-
-def compute_segment_metrics(y_true, y_pred, model_name):
-    segments = compute_spike_segments(y_true)
-    rows = []
-    for label, (mask, threshold) in segments.items():
-        if mask.sum() == 0:
-            rows.append(
-                {
-                    "model": model_name,
-                    "segment": label,
-                    "count": 0,
-                    "threshold": float(threshold),
-                    "mae": np.nan,
-                    "r2": np.nan,
-                    "smape": np.nan,
-                }
-            )
-            continue
-        metrics = evaluate(y_true[mask], y_pred[mask])
-        rows.append(
-            {
-                "model": model_name,
-                "segment": label,
-                "count": int(mask.sum()),
-                "threshold": float(threshold),
-                **metrics,
-            }
-        )
-    return rows
-
-
-def compute_calibration_curve(spike_prob, y_true, spike_threshold, n_bins=10):
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    true_spike = (y_true > spike_threshold).astype(int)
-    rows = []
-    for idx in range(n_bins):
-        left = bins[idx]
-        right = bins[idx + 1]
-        mask = (spike_prob >= left) & (spike_prob < right)
-        if mask.sum() == 0:
-            rows.append(
-                {
-                    "bin_left": float(left),
-                    "bin_right": float(right),
-                    "mean_prob": np.nan,
-                    "actual_rate": np.nan,
-                    "count": 0,
-                }
-            )
-            continue
-        rows.append(
-            {
-                "bin_left": float(left),
-                "bin_right": float(right),
-                "mean_prob": float(np.mean(spike_prob[mask])),
-                "actual_rate": float(np.mean(true_spike[mask])),
-                "count": int(mask.sum()),
-            }
-        )
-    return pd.DataFrame(rows)
-
-
-def plot_calibration_curve(calibration_df, output_path):
-    plt.figure(figsize=(6, 6))
-    plt.plot([0, 1], [0, 1], linestyle="--", color="gray", label="Ideal")
-    plt.plot(calibration_df["mean_prob"], calibration_df["actual_rate"], marker="o")
-    plt.xlabel("Predicted spike probability")
-    plt.ylabel("Actual spike rate")
-    plt.title("Spike Probability Calibration")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(output_path)
-    plt.close()
-
-
-def rolling_window_metrics(times, y_true, preds_dict, window_sizes, step_size=None):
-    rows = []
-    n = len(y_true)
-    for window in window_sizes:
-        if window <= 0:
-            continue
-        step = window if step_size is None else step_size
-        for start in range(0, n - window + 1, step):
-            end = start + window
-            window_times = times.iloc[start:end]
-            for model_name, preds in preds_dict.items():
-                metrics = evaluate(y_true[start:end], preds[start:end])
-                rows.append(
-                    {
-                        "model": model_name,
-                        "window": int(window),
-                        "start_time": window_times.iloc[0],
-                        "end_time": window_times.iloc[-1],
-                        **metrics,
-                    }
-                )
-    return pd.DataFrame(rows)
-
-
-def extract_logreg_importance(classifier, feature_cols):
-    if isinstance(classifier, Pipeline):
-        model = classifier.steps[-1][1]
-    else:
-        model = classifier
-    coef = model.coef_.ravel()
-    return pd.DataFrame(
-        {
-            "feature": feature_cols,
-            "coefficient": coef,
-            "importance": np.abs(coef),
-        }
-    ).sort_values("importance", ascending=False)
-
-
-def extract_lgb_importance(model, feature_cols):
-    if model is None:
-        return None
-    if hasattr(model, "feature_importances_"):
-        return pd.DataFrame(
-            {
-                "feature": feature_cols,
-                "importance": model.feature_importances_,
-            }
-        ).sort_values("importance", ascending=False)
-    return None
-
-
 def compute_regime_diagnostics(
     y_true,
     y_pred,
@@ -327,7 +196,6 @@ def compute_regime_diagnostics(
     spike_rate = float(true_spike.mean())
     pred_spike_rate = float(pred_spike.mean())
     spike_prob_mean = float(np.mean(spike_prob))
-    spike_prob_p50 = float(np.percentile(spike_prob, 50))
     spike_prob_p90 = float(np.percentile(spike_prob, 90))
     spike_prob_p99 = float(np.percentile(spike_prob, 99))
 
@@ -350,10 +218,114 @@ def compute_regime_diagnostics(
         "mae_spike": mae_spike,
         "mae_normal": mae_normal,
         "spike_prob_mean": spike_prob_mean,
-        "spike_prob_p50": spike_prob_p50,
         "spike_prob_p90": spike_prob_p90,
         "spike_prob_p99": spike_prob_p99,
     }
+
+
+def plot_regime_confusion_matrix(
+    output_dir: Path,
+    true_labels: np.ndarray,
+    pred_labels: np.ndarray,
+    label_names: list[str] | None = None,
+    filename: str = "regime_confusion_matrix.png",
+) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if label_names is None:
+        label_names = ["Normal", "Medium", "Extreme"]
+    labels = list(range(len(label_names)))
+    cm = confusion_matrix(true_labels, pred_labels, labels=labels)
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    im = ax.imshow(cm, cmap="Blues")
+    ax.set_xlabel("Predicted")
+    ax.set_ylabel("Actual")
+    ax.set_xticks(labels)
+    ax.set_yticks(labels)
+    ax.set_xticklabels(label_names, rotation=30, ha="right")
+    ax.set_yticklabels(label_names)
+    ax.set_title("Regime Confusion Matrix")
+
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            ax.text(j, i, str(cm[i, j]), ha="center", va="center", color="black")
+
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    fig.tight_layout()
+    fig.savefig(output_dir / filename)
+    plt.close(fig)
+
+
+def plot_regime_distribution_over_time(
+    output_dir: Path,
+    timestamps: pd.Series,
+    regime_labels: np.ndarray,
+    label_names: list[str] | None = None,
+    filename: str = "regime_distribution_over_time.png",
+) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if label_names is None:
+        label_names = ["Normal", "Medium", "Extreme"]
+    df = pd.DataFrame(
+        {"datetime": pd.to_datetime(timestamps), "label": regime_labels}
+    ).sort_values("datetime")
+    df["date"] = df["datetime"].dt.date
+    counts = df.groupby(["date", "label"]).size().unstack(fill_value=0)
+    proportions = counts.div(counts.sum(axis=1), axis=0)
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    for label_id, name in enumerate(label_names):
+        if label_id in proportions.columns:
+            ax.plot(
+                pd.to_datetime(proportions.index),
+                proportions[label_id],
+                label=name,
+            )
+    ax.set_ylim(0, 1)
+    ax.set_title("Regime Distribution Over Time")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Share of observations")
+    ax.legend()
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    fig.savefig(output_dir / filename)
+    plt.close(fig)
+
+
+def plot_spike_timeline(
+    output_dir: Path,
+    timestamps: pd.Series,
+    y_true: np.ndarray,
+    regime_labels: np.ndarray,
+    thresh_med: np.ndarray | None = None,
+    thresh_ext: np.ndarray | None = None,
+    filename: str = "spike_timeline.png",
+) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    times = pd.to_datetime(timestamps)
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.plot(times, y_true, color="black", linewidth=1.2, label="Actual")
+    if thresh_med is not None:
+        ax.plot(times, thresh_med, linestyle="--", color="#ff7f0e", label="Medium threshold")
+    if thresh_ext is not None:
+        ax.plot(times, thresh_ext, linestyle="--", color="#d62728", label="Extreme threshold")
+
+    med_mask = regime_labels == 1
+    ext_mask = regime_labels == 2
+    if med_mask.any():
+        ax.scatter(times[med_mask], y_true[med_mask], color="#ff7f0e", s=12, label="Medium spike")
+    if ext_mask.any():
+        ax.scatter(times[ext_mask], y_true[ext_mask], color="#d62728", s=12, label="Extreme spike")
+
+    ax.set_title("Spike Occurrence Timeline")
+    ax.set_xlabel("Time")
+    ax.set_ylabel("Price")
+    ax.legend()
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    fig.savefig(output_dir / filename)
+    plt.close(fig)
 
 
 def build_boosting_model(model_type, params):
@@ -462,32 +434,12 @@ def predict_regime(
     prob_threshold,
     use_log_target,
 ):
-    pred_blend, _, spike_prob, use_spike, _, _ = predict_regime_components(
-        X,
-        classifier,
-        normal_model,
-        spike_model,
-        prob_threshold,
-        use_log_target,
-    )
-    return pred_blend, spike_prob, use_spike
-
-
-def predict_regime_components(
-    X,
-    classifier,
-    normal_model,
-    spike_model,
-    prob_threshold,
-    use_log_target,
-):
     spike_prob = classifier.predict_proba(X)[:, 1]
     pred_normal = inverse_transform_target(normal_model.predict(X), use_log_target)
     pred_spike = inverse_transform_target(spike_model.predict(X), use_log_target)
-    pred_blend = blend_predictions(spike_prob, pred_normal, pred_spike)
-    pred_hard = np.where(spike_prob > prob_threshold, pred_spike, pred_normal)
+    preds = blend_predictions(spike_prob, pred_normal, pred_spike)
     use_spike = spike_prob > prob_threshold
-    return pred_blend, pred_hard, spike_prob, use_spike, pred_normal, pred_spike
+    return preds, spike_prob, use_spike
 
 
 def evaluate(y_true, y_pred):
@@ -575,7 +527,7 @@ def cross_validate_regime_model(
             regime_spike_weight,
         )
 
-        pred_blend, pred_hard, spike_prob, use_spike, _, _ = predict_regime_components(
+        preds, spike_prob, use_spike = predict_regime(
             X_val,
             classifier,
             normal_model,
@@ -583,19 +535,13 @@ def cross_validate_regime_model(
             regime_prob_threshold,
             use_log_target,
         )
-        metrics_blend = evaluate(y_val, pred_blend)
-        metrics_blend["fold"] = fold
-        metrics_blend["model"] = "Regime"
-        rows.append(metrics_blend)
-
-        metrics_hard = evaluate(y_val, pred_hard)
-        metrics_hard["fold"] = fold
-        metrics_hard["model"] = "RegimeHard"
-        rows.append(metrics_hard)
+        metrics = evaluate(y_val, preds)
+        metrics["fold"] = fold
+        rows.append(metrics)
 
         diag = compute_regime_diagnostics(
             y_val.values,
-            pred_blend,
+            preds,
             spike_prob,
             threshold,
             regime_prob_threshold,
@@ -612,6 +558,271 @@ def cross_validate_regime_model(
             print("Spike model usage:", int(use_spike.sum()))
 
     return pd.DataFrame(rows), pd.DataFrame(diag_rows)
+
+
+def hard_switch_predictions(
+    spike_prob: np.ndarray,
+    normal_pred: np.ndarray,
+    spike_pred: np.ndarray,
+    prob_threshold: float,
+) -> np.ndarray:
+    use_spike = spike_prob > prob_threshold
+    return np.where(use_spike, spike_pred, normal_pred)
+
+
+def evaluate_price_buckets(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    q90: float,
+    q95: float,
+) -> list[dict]:
+    buckets = [
+        ("top_10", y_true >= q90),
+        ("top_5", y_true >= q95),
+        ("normal", y_true < q90),
+    ]
+    rows = []
+    for name, mask in buckets:
+        if mask.sum() == 0:
+            metrics = {"mae": np.nan, "r2": np.nan, "smape": np.nan}
+        else:
+            metrics = {
+                "mae": float(mean_absolute_error(y_true[mask], y_pred[mask])),
+                "r2": float(r2_score(y_true[mask], y_pred[mask])),
+                "smape": float(smape(y_true[mask], y_pred[mask])),
+            }
+        metrics["bucket"] = name
+        metrics["count"] = int(mask.sum())
+        rows.append(metrics)
+    return rows
+
+
+def build_calibration_table(
+    spike_prob: np.ndarray,
+    true_spike: np.ndarray,
+    n_bins: int,
+) -> pd.DataFrame:
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    bin_ids = np.digitize(spike_prob, edges, right=True) - 1
+    rows = []
+    for b in range(n_bins):
+        mask = bin_ids == b
+        if mask.sum() == 0:
+            rows.append(
+                {
+                    "bin": b,
+                    "count": 0,
+                    "predicted": np.nan,
+                    "actual": np.nan,
+                    "bin_start": edges[b],
+                    "bin_end": edges[b + 1],
+                }
+            )
+            continue
+        rows.append(
+            {
+                "bin": b,
+                "count": int(mask.sum()),
+                "predicted": float(np.mean(spike_prob[mask])),
+                "actual": float(np.mean(true_spike[mask])),
+                "bin_start": edges[b],
+                "bin_end": edges[b + 1],
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def plot_calibration_curve(output_dir: Path, calib_df: pd.DataFrame) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.plot([0, 1], [0, 1], linestyle="--", color="gray", linewidth=1)
+    ax.plot(calib_df["predicted"], calib_df["actual"], marker="o", color="#1f77b4")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.set_xlabel("Predicted spike probability")
+    ax.set_ylabel("Observed spike frequency")
+    ax.set_title("Spike Probability Calibration")
+    fig.tight_layout()
+    fig.savefig(output_dir / "calibration_curve.png")
+    plt.close(fig)
+
+
+def compute_rolling_metrics(
+    pred_df: pd.DataFrame,
+    datetime_col: str,
+    model_cols: list[str],
+    window_days: int,
+    step_days: int,
+) -> pd.DataFrame:
+    df = pred_df.copy()
+    df[datetime_col] = pd.to_datetime(df[datetime_col])
+    df = df.sort_values(datetime_col)
+
+    start = df[datetime_col].min()
+    end = df[datetime_col].max()
+
+    rows = []
+    window = pd.Timedelta(days=window_days)
+    step = pd.Timedelta(days=step_days)
+    current = start
+
+    while current + window <= end:
+        window_end = current + window
+        mask = (df[datetime_col] >= current) & (df[datetime_col] < window_end)
+        if mask.sum() == 0:
+            current += step
+            continue
+        for col in model_cols:
+            metrics = {
+                "mae": float(mean_absolute_error(df.loc[mask, "actual"].values, df.loc[mask, col].values)),
+                "r2": float(r2_score(df.loc[mask, "actual"].values, df.loc[mask, col].values)),
+                "smape": float(smape(df.loc[mask, "actual"].values, df.loc[mask, col].values)),
+            }
+            metrics.update(
+                {
+                    "model": col,
+                    "window_start": current,
+                    "window_end": window_end,
+                    "count": int(mask.sum()),
+                }
+            )
+            rows.append(metrics)
+        current += step
+
+    return pd.DataFrame(rows)
+
+
+def cost_weighted_mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    weighted_error = np.abs(y_true - y_pred) * y_true
+    return float(np.mean(weighted_error))
+
+
+def spike_weighted_penalty(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    spike_quantile: float,
+    spike_multiplier: float,
+) -> float:
+    threshold = float(np.percentile(y_true, spike_quantile * 100.0))
+    weights = np.where(y_true >= threshold, spike_multiplier, 1.0)
+    return float(np.mean(np.abs(y_true - y_pred) * weights))
+
+
+def underprediction_penalty(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    spike_quantile: float,
+    underprediction_multiplier: float,
+) -> float:
+    threshold = float(np.percentile(y_true, spike_quantile * 100.0))
+    high_mask = y_true >= threshold
+    under_mask = y_pred < y_true
+    weights = np.where(high_mask & under_mask, underprediction_multiplier, 1.0)
+    return float(np.mean(np.abs(y_true - y_pred) * weights))
+
+
+def compute_daily_procurement_costs(
+    pred_df: pd.DataFrame,
+    datetime_col: str,
+    actual_col: str,
+    model_cols: list[str],
+) -> pd.DataFrame:
+    df = pred_df.copy()
+    df[datetime_col] = pd.to_datetime(df[datetime_col])
+    df["date"] = df[datetime_col].dt.date
+    rows = []
+    for col in model_cols:
+        daily = (
+            df.groupby("date")
+            .agg(actual_cost=(actual_col, "sum"), predicted_cost=(col, "sum"))
+            .reset_index()
+        )
+        daily["cost_error"] = daily["predicted_cost"] - daily["actual_cost"]
+        daily["abs_cost_error"] = daily["cost_error"].abs()
+        daily["model"] = col
+        rows.append(daily)
+    return pd.concat(rows, ignore_index=True)
+
+
+def plot_cumulative_monetary_error(output_dir: Path, daily_df: pd.DataFrame) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(10, 6))
+    for model_name, group in daily_df.groupby("model"):
+        group = group.sort_values("date")
+        dates = pd.to_datetime(group["date"])
+        cumulative_error = group["cost_error"].cumsum()
+        ax.plot(dates, cumulative_error, label=model_name)
+    ax.axhline(0, linestyle="--", color="black", linewidth=1)
+    ax.set_title("Cumulative Monetary Error")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Cumulative cost error")
+    ax.legend()
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    fig.savefig(output_dir / "cumulative_monetary_error.png")
+    plt.close(fig)
+
+
+def compute_daily_aggregate_errors(
+    pred_df: pd.DataFrame,
+    datetime_col: str,
+    actual_col: str,
+    model_cols: list[str],
+    eps: float = 1e-6,
+) -> pd.DataFrame:
+    df = pred_df.copy()
+    df[datetime_col] = pd.to_datetime(df[datetime_col])
+    df["date"] = df[datetime_col].dt.date
+    rows = []
+    for col in model_cols:
+        daily = (
+            df.groupby("date")
+            .agg(daily_actual=(actual_col, "sum"), daily_pred=(col, "sum"))
+            .reset_index()
+        )
+        denom = np.maximum(daily["daily_actual"].values, eps)
+        daily["daily_aggregate_error"] = np.abs(daily["daily_pred"] - daily["daily_actual"]) / denom
+        daily["model"] = col
+        rows.append(daily)
+    return pd.concat(rows, ignore_index=True)
+
+
+def summarize_daily_aggregate_errors(daily_df: pd.DataFrame) -> pd.DataFrame:
+    summary = (
+        daily_df.groupby("model")
+        .agg(
+            mean_daily_aggregate_error=("daily_aggregate_error", "mean"),
+            median_daily_aggregate_error=("daily_aggregate_error", "median"),
+            worst_daily_aggregate_error=("daily_aggregate_error", "max"),
+        )
+        .reset_index()
+    )
+    return summary
+
+
+def plot_daily_totals(output_dir: Path, daily_df: pd.DataFrame) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(12, 6))
+
+    actual = (
+        daily_df.drop_duplicates("date")
+        .sort_values("date")
+        .loc[:, ["date", "daily_actual"]]
+    )
+    ax.plot(pd.to_datetime(actual["date"]), actual["daily_actual"], label="Actual", color="black")
+
+    for model_name, group in daily_df.groupby("model"):
+        group = group.sort_values("date")
+        ax.plot(pd.to_datetime(group["date"]), group["daily_pred"], label=model_name)
+
+    ax.set_title("Daily Total: Actual vs Predicted")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Daily total price")
+    ax.legend()
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    fig.savefig(output_dir / "daily_totals_actual_vs_predicted.png")
+    plt.close(fig)
 
 
 def candidate_param_grid(model_type):
@@ -800,18 +1011,15 @@ def train_models(
         regime_min_samples,
         regime_spike_weight,
     )
-    regime_pred, regime_pred_hard, spike_prob, use_spike, pred_normal, pred_spike = (
-        predict_regime_components(
-            X_test,
-            classifier,
-            normal_model,
-            spike_model,
-            regime_prob_threshold,
-            use_log_target,
-        )
+    regime_pred, spike_prob, use_spike = predict_regime(
+        X_test,
+        classifier,
+        normal_model,
+        spike_model,
+        regime_prob_threshold,
+        use_log_target,
     )
     predictions["Regime"] = regime_pred
-    predictions["RegimeHard"] = regime_pred_hard
     models["Regime_classifier"] = classifier
     models["Regime_normal"] = normal_model
     models["Regime_spike"] = spike_model
@@ -900,6 +1108,7 @@ def train_models(
         regime_spike_weight,
         debug_fold,
     )
+    regime_cv["model"] = "Regime"
 
     cv_metrics = pd.concat([huber_cv, boost_cv, p50_cv, regime_cv], ignore_index=True)
     return models, predictions, cv_metrics, y_test, regime_outputs, regime_diag_cv
@@ -1018,17 +1227,6 @@ def main():
         help="Spike weight used when training spike model on all data (default: 5.0)",
     )
     parser.add_argument(
-        "--rolling-windows",
-        default="672,2880",
-        help="Comma-separated rolling window sizes (default: 672,2880)",
-    )
-    parser.add_argument(
-        "--rolling-step",
-        type=int,
-        default=None,
-        help="Step size for rolling evaluation (default: window size)",
-    )
-    parser.add_argument(
         "--debug-fold",
         type=int,
         default=None,
@@ -1107,89 +1305,16 @@ def main():
     comparison_df = pd.DataFrame(summary_rows)
     comparison_df = comparison_df[["model", "mae", "r2", "smape"]]
 
-    segment_rows = []
-    for model_name, preds in predictions.items():
-        segment_rows.extend(compute_segment_metrics(y_test.values, preds, model_name))
-    segment_df = pd.DataFrame(segment_rows)
-
-    calibration_df = None
-    if regime_outputs is not None:
-        calibration_df = compute_calibration_curve(
-            regime_outputs["spike_prob"],
-            y_test.values,
-            regime_outputs["threshold"],
-        )
-
-    threshold_eval_rows = []
-    threshold_diag_rows = []
-    for quantile in [0.85, 0.9, 0.95]:
-        classifier, normal_model, spike_model, threshold, spike_fallback = train_regime_models(
-            X_train,
-            y_train,
-            model_type,
-            models["boosting_params"],
-            args.use_log_target,
-            args.weight_quantile,
-            args.weight_multiplier,
-            quantile,
-            args.regime_min_samples,
-            args.regime_spike_weight,
-        )
-        pred_blend, pred_hard, spike_prob, _, _, _ = predict_regime_components(
-            X_test,
-            classifier,
-            normal_model,
-            spike_model,
-            args.regime_prob_threshold,
-            args.use_log_target,
-        )
-        metrics_blend = evaluate(y_test.values, pred_blend)
-        metrics_blend.update({"model": "Regime", "regime_quantile": quantile})
-        threshold_eval_rows.append(metrics_blend)
-
-        metrics_hard = evaluate(y_test.values, pred_hard)
-        metrics_hard.update({"model": "RegimeHard", "regime_quantile": quantile})
-        threshold_eval_rows.append(metrics_hard)
-
-        diag = compute_regime_diagnostics(
-            y_test.values,
-            pred_blend,
-            spike_prob,
-            threshold,
-            args.regime_prob_threshold,
-        )
-        diag.update({"regime_quantile": quantile, "spike_fallback": spike_fallback})
-        threshold_diag_rows.append(diag)
-
-    threshold_eval_df = pd.DataFrame(threshold_eval_rows)
-    threshold_diag_df = pd.DataFrame(threshold_diag_rows)
-
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     pred_df.to_csv(output_dir / "predictions.csv", index=False)
     comparison_df.to_csv(output_dir / "comparison_table.csv", index=False)
     cv_metrics.to_csv(output_dir / "metrics_cv.csv", index=False)
-    segment_df.to_csv(output_dir / "segment_metrics_holdout.csv", index=False)
-    threshold_eval_df.to_csv(output_dir / "regime_threshold_eval.csv", index=False)
-    threshold_diag_df.to_csv(output_dir / "regime_threshold_diag.csv", index=False)
     if regime_outputs is not None:
         holdout_diag = pd.DataFrame([regime_outputs["holdout_diag"]])
         holdout_diag.to_csv(output_dir / "regime_diagnostics_holdout.csv", index=False)
     if regime_diag_cv is not None:
         regime_diag_cv.to_csv(output_dir / "regime_diagnostics_cv.csv", index=False)
-    if calibration_df is not None:
-        calibration_df.to_csv(output_dir / "regime_calibration.csv", index=False)
-        plot_calibration_curve(calibration_df, output_dir / "regime_calibration.png")
-
-    window_sizes = [int(x) for x in args.rolling_windows.split(",") if x.strip()]
-    rolling_df = rolling_window_metrics(
-        test_df["datetime"],
-        y_test.values,
-        {k: v for k, v in predictions.items() if k != "P90"},
-        window_sizes,
-        args.rolling_step,
-    )
-    rolling_df.to_csv(output_dir / "rolling_metrics_holdout.csv", index=False)
 
     plot_results(pred_df, output_dir, plot_points=args.plot_points, boost_label=model_type.upper())
 
@@ -1203,22 +1328,6 @@ def main():
         print("Regime holdout diagnostics:", regime_outputs["holdout_diag"])
     print("\nBoosting params:")
     print(models["boosting_params"])
-
-    classifier_importance = extract_logreg_importance(
-        models["Regime_classifier"],
-        feature_cols,
-    )
-    classifier_importance.to_csv(
-        output_dir / "regime_classifier_importance.csv",
-        index=False,
-    )
-
-    spike_importance = extract_lgb_importance(models["Regime_spike"], feature_cols)
-    if spike_importance is not None:
-        spike_importance.to_csv(
-            output_dir / "regime_spike_model_importance.csv",
-            index=False,
-        )
 
 
 if __name__ == "__main__":
