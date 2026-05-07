@@ -1386,11 +1386,21 @@ def run_pipeline(config: Config) -> None:
             }
         )
         sweep_rows.append(metrics)
+        # compute thresholds aligned to the holdout (test) period before diagnostics
+        _, thresh_med_test, thresh_ext_test = compute_dynamic_labels(
+            y_test,
+            datetime_series=test_df[config.datetime_col],
+            strategy=config.regime_strategy,
+            q_med=rq,
+            q_ext=config.regime_extreme_quantile,
+            classes=config.regime_classes,
+            rolling_window_days=config.rolling_window_days,
+        )
         diag = compute_regime_diagnostics(
             y_test.values,
             preds_s,
             prob_s,
-            thresh_med_s.values,
+            thresh_med_test.values,
             config.regime_prob_threshold,
         )
         diag.update(
@@ -1566,13 +1576,28 @@ def run_pipeline(config: Config) -> None:
         comparison_df.to_csv(output_dir / "regime_strategy_comparison.csv", index=False)
 
     # Feature importances
-    clf = classifier.named_steps["logreg"]
-    coef = np.atleast_2d(clf.coef_)
-    clf_imp = pd.DataFrame({"feature": feature_cols})
-    for idx in range(coef.shape[0]):
-        clf_imp[f"class_{idx}_coef"] = coef[idx]
-    clf_imp["abs_mean_coef"] = np.mean(np.abs(coef), axis=0)
-    clf_imp = clf_imp.sort_values("abs_mean_coef", ascending=False)
+    # Robustly get the fitted classifier inside the pipeline (support different step names)
+    clf = None
+    for step_name in ("logreg", "clf", "model"):
+        if step_name in classifier.named_steps:
+            clf = classifier.named_steps[step_name]
+            break
+    if clf is None:
+        # fallback to last step in pipeline
+        clf = classifier.steps[-1][1]
+
+    # Extract coefficients if available, otherwise create an empty table
+    coef = getattr(clf, "coef_", None)
+    if coef is None:
+        clf_imp = pd.DataFrame({"feature": feature_cols})
+        clf_imp["abs_mean_coef"] = 0.0
+    else:
+        coef = np.atleast_2d(coef)
+        clf_imp = pd.DataFrame({"feature": feature_cols})
+        for idx in range(coef.shape[0]):
+            clf_imp[f"class_{idx}_coef"] = coef[idx]
+        clf_imp["abs_mean_coef"] = np.mean(np.abs(coef), axis=0)
+        clf_imp = clf_imp.sort_values("abs_mean_coef", ascending=False)
     clf_imp.to_csv(output_dir / "feature_importance_regime_classifier.csv", index=False)
 
     for name, model in [

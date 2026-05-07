@@ -1,2 +1,0 @@
-spike_rate,pred_spike_rate,precision,recall,f1,mae_spike,mae_normal,spike_prob_mean,spike_prob_p90,spike_prob_p99
-0.0,0.05627076411960133,0.0,0.0,0.0,,369.69394052965265,0.05274006413719872,0.1202689702954153,0.635805909669622
