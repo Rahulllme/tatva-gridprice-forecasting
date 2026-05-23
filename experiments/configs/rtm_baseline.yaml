@@ -1,0 +1,15 @@
+input_csv: data/processed/final_data.csv
+output_dir: outputs/rtm
+datetime_col: datetime
+target_market: RTM
+target_col: price
+market_columns:
+  DAM: dam_price
+  GDAM: gdam_price
+  RTM: rtm_price
+lead_steps: 4
+target_lags: [4, 8, 12, 96]
+rolling_windows: [16, 96]
+cross_market_lags: [4, 8, 12, 96]
+spike_baseline_lag: 4
+compare_regime_strategies: false

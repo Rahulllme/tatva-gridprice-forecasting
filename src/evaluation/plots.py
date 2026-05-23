@@ -167,9 +167,44 @@ def build_regime_classifier():
     )
 
 
-def compute_spike_labels(y_values, quantile):
-    threshold = np.percentile(y_values, quantile * 100.0)
-    return threshold, (y_values > threshold).astype(int)
+def compute_regime_labels(
+    y_values,
+    strategy,
+    rolling_window,
+    quantile,
+    zscore_threshold,
+    vol_multiplier,
+    baseline_lag,
+):
+    y_series = pd.Series(y_values)
+    baseline_lag = max(1, int(baseline_lag))
+    history = y_series.shift(1)
+    min_periods = max(1, int(rolling_window * 0.25))
+    roll = history.rolling(rolling_window, min_periods=min_periods)
+    quantile_thresh = roll.quantile(quantile)
+    mean_s = roll.mean()
+    std_s = roll.std()
+
+    z_thresh = mean_s + zscore_threshold * std_s
+    baseline = y_series.shift(baseline_lag)
+    vol_thresh = baseline + vol_multiplier * std_s
+
+    if strategy == "rolling_quantile":
+        threshold = quantile_thresh
+    elif strategy == "zscore":
+        threshold = z_thresh
+    elif strategy == "vol_adj":
+        threshold = vol_thresh
+    elif strategy == "hybrid":
+        threshold = pd.concat(
+            [quantile_thresh, z_thresh, vol_thresh],
+            axis=1,
+        ).min(axis=1)
+    else:
+        raise ValueError(f"Unknown regime strategy: {strategy}")
+
+    threshold = threshold.ffill().bfill()
+    return threshold, (y_series > threshold).astype(int).values
 
 
 def blend_predictions(spike_prob, normal_pred, spike_pred):
@@ -182,13 +217,45 @@ def compute_regime_diagnostics(
     spike_prob,
     spike_threshold,
     prob_threshold,
+    valley_threshold=None,
+    pred_labels=None,
+    bidirectional=False,
 ):
-    true_spike = (y_true > spike_threshold).astype(int)
-    pred_spike = (spike_prob > prob_threshold).astype(int)
+    def subset_metrics(name, mask):
+        if mask.sum() == 0:
+            return {
+                f"mae_{name}": np.nan,
+                f"smape_{name}": np.nan,
+                f"r2_{name}": np.nan,
+                f"count_{name}": int(mask.sum()),
+            }
+        mae = float(mean_absolute_error(y_true[mask], y_pred[mask]))
+        smape_val = float(smape(y_true[mask], y_pred[mask]))
+        r2_val = float(r2_score(y_true[mask], y_pred[mask])) if mask.sum() > 1 else np.nan
+        return {
+            f"mae_{name}": mae,
+            f"smape_{name}": smape_val,
+            f"r2_{name}": r2_val,
+            f"count_{name}": int(mask.sum()),
+        }
 
+    threshold_high = np.asarray(spike_threshold)
+    threshold_high = np.where(np.isnan(threshold_high), np.inf, threshold_high)
+    true_spike = y_true > threshold_high
+
+    if valley_threshold is not None:
+        threshold_low = np.asarray(valley_threshold)
+        threshold_low = np.where(np.isnan(threshold_low), -np.inf, threshold_low)
+        true_valley = y_true < threshold_low
+        true_normal = ~(true_spike | true_valley)
+    else:
+        true_valley = None
+        true_normal = ~true_spike
+
+    pred_spike = spike_prob > prob_threshold
     precision, recall, f1, _ = precision_recall_fscore_support(
-        true_spike,
-        pred_spike,
+        true_spike.astype(int),
+        pred_spike.astype(int),
         average="binary",
         zero_division=0,
     )
@@ -199,28 +266,33 @@ def compute_regime_diagnostics(
     spike_prob_p90 = float(np.percentile(spike_prob, 90))
     spike_prob_p99 = float(np.percentile(spike_prob, 99))
 
-    if true_spike.sum() == 0:
-        mae_spike = np.nan
-    else:
-        mae_spike = float(mean_absolute_error(y_true[true_spike == 1], y_pred[true_spike == 1]))
-
-    if true_spike.sum() == len(true_spike):
-        mae_normal = np.nan
-    else:
-        mae_normal = float(mean_absolute_error(y_true[true_spike == 0], y_pred[true_spike == 0]))
-
-    return {
+    metrics = {
         "spike_rate": spike_rate,
         "pred_spike_rate": pred_spike_rate,
         "precision": float(precision),
         "recall": float(recall),
         "f1": float(f1),
-        "mae_spike": mae_spike,
-        "mae_normal": mae_normal,
         "spike_prob_mean": spike_prob_mean,
         "spike_prob_p90": spike_prob_p90,
         "spike_prob_p99": spike_prob_p99,
     }
+    metrics.update(subset_metrics("spike", true_spike))
+    metrics.update(subset_metrics("normal", true_normal))
+
+    if true_valley is not None:
+        metrics.update(subset_metrics("valley", true_valley))
+        if pred_labels is not None and bidirectional:
+            pred_valley = pred_labels == 0
+            v_prec, v_rec, v_f1, _ = precision_recall_fscore_support(
+                true_valley.astype(int),
+                pred_valley.astype(int),
+                average="binary",
+                zero_division=0,
+            )
+            metrics["valley_precision"] = float(v_prec)
+            metrics["valley_recall"] = float(v_rec)
+            metrics["valley_f1"] = float(v_f1)
+    return metrics
 
 
 def plot_regime_confusion_matrix(
@@ -297,28 +369,64 @@ def plot_spike_timeline(
     timestamps: pd.Series,
     y_true: np.ndarray,
     regime_labels: np.ndarray,
-    thresh_med: np.ndarray | None = None,
-    thresh_ext: np.ndarray | None = None,
+    thresh_low: np.ndarray | None = None,
+    thresh_high: np.ndarray | None = None,
+    label_names: list[str] | None = None,
     filename: str = "spike_timeline.png",
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     times = pd.to_datetime(timestamps)
+    label_names = label_names or ["Normal", "Medium", "Extreme"]
+    has_valley = any("valley" in name.lower() for name in label_names)
 
     fig, ax = plt.subplots(figsize=(12, 5))
     ax.plot(times, y_true, color="black", linewidth=1.2, label="Actual")
-    if thresh_med is not None:
-        ax.plot(times, thresh_med, linestyle="--", color="#ff7f0e", label="Medium threshold")
-    if thresh_ext is not None:
-        ax.plot(times, thresh_ext, linestyle="--", color="#d62728", label="Extreme threshold")
+    if thresh_low is not None:
+        ax.plot(
+            times,
+            thresh_low,
+            linestyle="--",
+            color="#1f77b4",
+            label=f"{label_names[0]} threshold" if has_valley else "Medium threshold",
+        )
+    if thresh_high is not None:
+        ax.plot(
+            times,
+            thresh_high,
+            linestyle="--",
+            color="#d62728",
+            label=f"{label_names[-1]} threshold" if has_valley else "Extreme threshold",
+        )
 
-    med_mask = regime_labels == 1
-    ext_mask = regime_labels == 2
-    if med_mask.any():
-        ax.scatter(times[med_mask], y_true[med_mask], color="#ff7f0e", s=12, label="Medium spike")
-    if ext_mask.any():
-        ax.scatter(times[ext_mask], y_true[ext_mask], color="#d62728", s=12, label="Extreme spike")
-
-    ax.set_title("Spike Occurrence Timeline")
+    if has_valley:
+        valley_mask = regime_labels == 0
+        spike_mask = regime_labels == 2
+        if valley_mask.any():
+            ax.scatter(
+                times[valley_mask],
+                y_true[valley_mask],
+                color="#1f77b4",
+                s=12,
+                label=label_names[0],
+            )
+        if spike_mask.any():
+            ax.scatter(
+                times[spike_mask],
+                y_true[spike_mask],
+                color="#d62728",
+                s=12,
+                label=label_names[-1],
+            )
+        ax.set_title("Regime Occurrence Timeline")
+    else:
+        med_mask = regime_labels == 1
+        ext_mask = regime_labels == 2
+        if med_mask.any():
+            ax.scatter(times[med_mask], y_true[med_mask], color="#ff7f0e", s=12, label=label_names[1])
+        if ext_mask.any():
+            ext_label = label_names[2] if len(label_names) > 2 else "Spike"
+            ax.scatter(times[ext_mask], y_true[ext_mask], color="#d62728", s=12, label=ext_label)
+        ax.set_title("Spike Occurrence Timeline")
     ax.set_xlabel("Time")
     ax.set_ylabel("Price")
     ax.legend()
@@ -373,10 +481,23 @@ def train_regime_models(
     weight_quantile,
     weight_multiplier,
     regime_quantile,
+    regime_strategy,
+    regime_rolling_window,
+    regime_zscore_threshold,
+    regime_vol_multiplier,
+    regime_baseline_lag,
     min_spike_samples,
     regime_spike_weight,
 ):
-    threshold, spike_labels = compute_spike_labels(y_train.values, regime_quantile)
+    threshold, spike_labels = compute_regime_labels(
+        y_train,
+        strategy=regime_strategy,
+        rolling_window=regime_rolling_window,
+        quantile=regime_quantile,
+        zscore_threshold=regime_zscore_threshold,
+        vol_multiplier=regime_vol_multiplier,
+        baseline_lag=regime_baseline_lag,
+    )
     classifier = build_regime_classifier()
     classifier.fit(X_train, spike_labels)
 
@@ -500,6 +621,11 @@ def cross_validate_regime_model(
     weight_quantile,
     weight_multiplier,
     regime_quantile,
+    regime_strategy,
+    regime_rolling_window,
+    regime_zscore_threshold,
+    regime_vol_multiplier,
+    regime_baseline_lag,
     regime_prob_threshold,
     min_spike_samples,
     regime_spike_weight,
@@ -523,6 +649,11 @@ def cross_validate_regime_model(
             weight_quantile,
             weight_multiplier,
             regime_quantile,
+            regime_strategy,
+            regime_rolling_window,
+            regime_zscore_threshold,
+            regime_vol_multiplier,
+            regime_baseline_lag,
             min_spike_samples,
             regime_spike_weight,
         )
@@ -939,6 +1070,11 @@ def train_models(
     weight_multiplier,
     debug_fold,
     regime_quantile,
+    regime_strategy,
+    regime_rolling_window,
+    regime_zscore_threshold,
+    regime_vol_multiplier,
+    regime_baseline_lag,
     regime_prob_threshold,
     regime_min_samples,
     regime_spike_weight,
@@ -1008,6 +1144,11 @@ def train_models(
         weight_quantile,
         weight_multiplier,
         regime_quantile,
+        regime_strategy,
+        regime_rolling_window,
+        regime_zscore_threshold,
+        regime_vol_multiplier,
+        regime_baseline_lag,
         regime_min_samples,
         regime_spike_weight,
     )
@@ -1103,6 +1244,11 @@ def train_models(
         weight_quantile,
         weight_multiplier,
         regime_quantile,
+        regime_strategy,
+        regime_rolling_window,
+        regime_zscore_threshold,
+        regime_vol_multiplier,
+        regime_baseline_lag,
         regime_prob_threshold,
         regime_min_samples,
         regime_spike_weight,
@@ -1279,6 +1425,11 @@ def main():
         weight_multiplier=args.weight_multiplier,
         debug_fold=args.debug_fold,
         regime_quantile=args.regime_quantile,
+        regime_strategy=args.regime_strategy,
+        regime_rolling_window=args.regime_rolling_window,
+        regime_zscore_threshold=args.regime_zscore_threshold,
+        regime_vol_multiplier=args.regime_vol_multiplier,
+        regime_baseline_lag=args.regime_baseline_lag,
         regime_prob_threshold=args.regime_prob_threshold,
         regime_min_samples=args.regime_min_samples,
         regime_spike_weight=args.regime_spike_weight,

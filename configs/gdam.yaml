@@ -1,0 +1,27 @@
+input_csv: data/processed/final_data.csv
+output_dir: outputs/gdam
+datetime_col: datetime
+target_market: GDAM
+target_col: price
+market_columns:
+  DAM: dam_price
+  GDAM: gdam_price
+  RTM: rtm_price
+lead_steps: 96
+target_lags: [96, 192]
+rolling_windows: [96]
+cross_market_lags: [96, 192]
+spike_baseline_lag: 96
+test_size: 0.2
+n_splits: 5
+regime_quantile: 0.9
+regime_extreme_quantile: 0.98
+regime_prob_threshold: 0.3
+regime_min_samples: 50
+regime_spike_weight: 5.0
+regime_strategy: rolling_quantile
+regime_classes: 3
+regime_zscore_threshold: 1.28
+regime_vol_multiplier: 2.0
+regime_baseline_lag: 96
+compare_regime_strategies: false
