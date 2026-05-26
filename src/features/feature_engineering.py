@@ -78,14 +78,14 @@ df['demand_supply_ratio'] = df['buy_mw'] / (df['sell_mw'] + 1)
 
 def _label_regime(row, strategy=regime_strategy):
     if strategy == 'quantile':
-        return 'spike' if row['is_quantile_spike'] else 'normal'
+        return 'spike' if row.get('is_quantile_spike', 0) else 'normal'
     if strategy == 'zscore':
-        return 'spike' if row['is_z_spike'] else 'normal'
+        return 'spike' if row.get('is_z_spike', 0) else 'normal'
     if strategy == 'vol_adj':
-        return 'spike' if row['is_vol_adj_spike'] else 'normal'
+        return 'spike' if row.get('is_vol_adj_spike', 0) else 'normal'
     # hybrid: label as spike if any detector fires
     if strategy == 'hybrid':
-        return 'spike' if (row['is_quantile_spike'] or row['is_z_spike'] or row['is_vol_adj_spike']) else 'normal'
+        return 'spike' if (row.get('is_quantile_spike', 0) or row.get('is_z_spike', 0) or row.get('is_vol_adj_spike', 0)) else 'normal'
     return 'unknown'
 
 # Apply regime labeling (row-wise to allow easy strategy switching)

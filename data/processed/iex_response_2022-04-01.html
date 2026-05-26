@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+    <meta name="description" content="">
+    <meta name="author" content="">
+    <link rel="icon" href="/docs/4.0/assets/img/favicons/favicon.ico">
+
+    <title>IEX Price</title>
+
+
+    <!-- Bootstrap core CSS -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.0.0/dist/css/bootstrap.min.css" integrity="sha384-Gn5384xqQ1aoWXA+058RXPxPg6fy4IWvTNh0E263XmFcJlSAwiGgFAW/dAiS6JXm" crossorigin="anonymous">
+
+    <!-- Custom styles for this template -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-select@1.13.14/dist/css/bootstrap-select.min.css">
+    <link rel="stylesheet" href="https://cdn.datatables.net/2.0.8/css/dataTables.dataTables.css">
+    <link rel="stylesheet" href="https://cdn.datatables.net/buttons/3.0.2/css/buttons.dataTables.css">
+	<style>th.dt-center, td.dt-center { text-align: center !important; }
+	button.dt-button.buttons-csv {
+    background: #009688;
+    color: white;
+    border-color: #009688;
+}
+body {
+    background-image: url(bg.jpg);
+    background-blend-mode: multiply;
+    background-color: #00000052;
+}
+table.dataTable thead th {
+  white-space: nowrap
+}
+tr:has(> td.colorBg) {
+    background-color: #ff572252 !important;
+}
+</style>
+  <script>var __uzdbm_1 = "3d28a054-82c3-4d59-8eea-d933ca76ed96";var __uzdbm_2 = "MjVkYTAzM2ItY2Uwei00MzdiLTk0MzctYTM3MjhiZjY0YTM2JDExMC4yMjcuNTkuMTI3";var __uzdbm_3 = "";var __uzdbm_4 = "false";var __uzdbm_5 = "";var __uzdbm_6 = "";var __uzdbm_7 = "";</script> <script>   (function (w, d, e, u, c, g, a, b) {     w["SSJSConnectorObj"] = w["SSJSConnectorObj"] || {       ss_cid: c,       domain_info: "auto",     };     w[g] = function (i, j) {       w["SSJSConnectorObj"][i] = j;     };     a = d.createElement(e);     a.async = true;     if (       navigator.userAgent.indexOf('MSIE') !== -1 ||       navigator.appVersion.indexOf('Trident/') > -1     ) {       u = u.replace("/advanced/", "/advanced/ie/");     }     a.src = u;     b = d.getElementsByTagName(e)[0];     b.parentNode.insertBefore(a, b);   })(     window, document, "script", "https://www.iexrtmprice.com/18f5227b-e27b-445a-a53f-f845fbe69b40/stormcaster.js", "ce11", "ssConf"   );   ssConf("c1", "https://www.iexrtmprice.com");   ssConf("c3", "c99a4269-161c-4242-a3f0-28d44fa6ce24");   ssConf("au", "iexrtmprice.com");   ssConf("cu", "validate.perfdrive.com, ssc"); </script></head>
+    <body>
+
+    <nav class="navbar navbar-expand-md navbar-dark fixed-top bg-dark">
+      <a class="navbar-brand" href="https://www.iexindia.com/"><img src="https://iexindia.com/_next/image?url=%2Fimages%2Flogo.png&w=1920&q=75" width="100" /></a>
+      <button class="navbar-toggler" type="button" data-toggle="collapse" data-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+        <span class="navbar-toggler-icon"></span>
+      </button>
+      <div class="collapse navbar-collapse" id="navbarCollapse">
+        <form class="form-inline mt-2 mt-md-0 mb-0" method="post">
+			<div class="form-group mx-sm-3">
+				<select name="segment" class="form-control" required>
+				  <option value="">Select Segment</option>
+				  <option selected value="1">DAM</option>
+				  <option  value="2">GDAM</option>
+				  <option  value="3">RTM</option>
+				</select>
+			</div>
+			<div class="form-group mx-sm-3 AreaCodeboxForVol">
+				<select name="area_codeForVol[]" id="mySelect1" title="Select Area" class="selectpicker" data-live-search="true" multiple data-max-options="4" >
+				  <option  value="N1" data-tokens="N1">N1</option>
+				  <option  value="N2" data-tokens="N2">N2</option>
+				  <option  value="N3" data-tokens="N3">N3</option>
+				  <option  value="E1" data-tokens="E1">E1</option>
+				  <option  value="E2" data-tokens="E2">E2</option>
+				  <option  value="W1" data-tokens="W1">W1</option>
+				  <option  value="W2" data-tokens="W2">W2</option>
+				  <option  value="W3" data-tokens="W3">W3</option>
+				  <option  value="S1" data-tokens="S1">S1</option>
+				  <option  value="S2" data-tokens="S2">S2</option>
+				  <option  value="S3" data-tokens="S3">S3</option>
+				  <option  value="A1" data-tokens="A1">A1</option>
+				  <option  value="A2" data-tokens="A2">A2</option>
+				</select>
+			</div>
+			<div class="form-group mx-sm-3 AreaCodebox">
+				<select name="area_code[]" id="mySelect" title="Select State"  class="selectpicker" data-live-search="true" data-max-options="1">
+				  <option  value="N1_J&K" data-tokens="J&K">J&K</option>
+				  <option  value="N1_Himachal Pradesh" data-tokens="Himachal Pradesh">Himachal Pradesh</option>
+				  <option  value="N1_Chandigarh" data-tokens="Chandigarh">Chandigarh</option>
+				  <option  value="N1_Haryana" data-tokens="Haryana">Haryana</option>
+				  <option  value="N2_Uttar Pradesh" data-tokens="UP Uttar Pradesh">UP</option>
+				  <option  value="N2_Uttarakhand" data-tokens="Uttarakhand">Uttarakhand</option>
+				  <option  value="N2_Rajasthan" data-tokens="Rajasthan">Rajasthan</option>
+				  <option  value="N2_Delhi" data-tokens="Delhi">Delhi</option>
+				  <option  value="N3_Punjab" data-tokens="Punjab">Punjab</option>
+				  <option  value="E1_West Bengal" data-tokens="West Bengal">West Bengal</option>
+				  <option  value="E1_Sikkim" data-tokens="Sikkim">Sikkim</option>
+				  <option  value="E1_Bihar" data-tokens="Bihar">Bihar</option>
+				  <option  value="E1_Jharkhand" data-tokens="Jharkhand">Jharkhand</option>
+				  <option  value="E2_Odisha" data-tokens="Odisha">Odisha</option>
+				  <option  value="W1_MP" data-tokens="MP">MP</option>
+				  <option  value="W2_Maharashtra" data-tokens="Maharashtra">Maharashtra</option>
+				  <option  value="W2_Gujarat" data-tokens="Gujarat">Gujarat</option>
+				  <option  value="W2_Daman and Diu" data-tokens="Daman and Diu">Daman and Diu</option>
+				  <option  value="W2_Dadar and Nagar Haveli" data-tokens="Dadar and Nagar Haveli">Dadar and Nagar Haveli</option>
+				  <option  value="W2_Goa (West)" data-tokens="Goa (West)">Goa (West)</option>
+				  <option  value="W3_Chhattisgarh" data-tokens="Chhattisgarh">Chhattisgarh</option>
+				  <option  value="S1_AP" data-tokens="AP">AP</option>
+				  <option  value="S1_Telangana" data-tokens="Telangana">Telangana</option>
+				  <option  value="S1_Karnataka" data-tokens="Karnataka">Karnataka</option>
+				  <option  value="S1_Goa (South)" data-tokens="Goa (South)">Goa (South)</option>
+				  <option  value="S2_Tamil Nadu" data-tokens="Tamil Nadu">Tamil Nadu</option>
+				  <option  value="S2_Puducherry" data-tokens="Puducherry">Puducherry</option>
+				  <option  value="A1_Tripura" data-tokens="Tripura">Tripura</option>
+				  <option  value="A1_Meghalaya" data-tokens="Meghalaya">Meghalaya</option>
+				  <option  value="A1_Manipur" data-tokens="Manipur">Manipur</option>
+				  <option  value="A1_Mizoram" data-tokens="Mizoram">Mizoram</option>
+				  <option  value="A1_Nagaland" data-tokens="Nagaland">Nagaland</option>
+				  <option  value="A2_Assam" data-tokens="Assam">Assam</option>
+				  <option  value="A2_Arunachal Pradesh" data-tokens="Arunachal Pradesh">Arunachal Pradesh</option>
+				  <option  value="S3_Kerala" data-tokens="Kerala">Kerala</option>
+				</select>
+			</div>
+			<div class="form-group mx-sm-3">
+				<label for="date" class="text-white mr-2">From</label>
+				<input value="01-04-2022" type="date" class="form-control" id="fromDate" onchange="checkMaxDate();return false;" name="dlvDate" placeholder="Select Date" required="required">
+			</div>
+			<div class="form-group mx-sm-3 toDateBox">
+				<label for="tdate" class="text-white mr-2">To</label>
+				<input value="01-04-2022" type="date" class="form-control" id="toDate" onchange="checkMaxDate();return false;" name="tdlvDate" placeholder="Select Date" required="required">
+			</div>
+			
+          <button class="btn btn-danger my-2 my-sm-0" id="submit_btn" name="submitForm" type="submit">Search</button>
+        </form>
+      </div>
+    </nav>
+
+    <main role="main" class="container-fluid mt-5" style="max-width: 96vw;">
+		<div class="row">
+			<div class="col-md-12" style="background: #ffffffe8;">
+				<p class="p-1"></p>
+				
+				  
+				  
+
+								
+								<p style="margin-bottom: -37px;padding-top: 18px;padding-left: 80px;font-size: 16px;font-weight: bold;">Cleared Volume and Clearing Price data for the Bid Area of the selected State</p>
+				<table id="example" class="table table-striped table-bordered" style="width:100%">
+				  <thead class="thead-light">
+					<tr>
+					  <th scope="col">Delivery Date</th>
+					  <th scope="col">Time Period</th>
+					  <th scope="col">Cleared Buy (MW)</th>
+					  <th scope="col">Cleared Sell (MW)</th>
+					  <!--<th scope="col">MCP</th>-->
+					  					  <!--<th scope="col">(<//?=$stateNamearry[1];?>) Price (Rs./MWh)</th>-->
+					  <th scope="col">Price (Rs./MWh)</th>
+					  					</tr>
+				  </thead>
+				  <tbody>
+				
+									<tr >
+						<td>01/04/2022</td>
+						<td>00:00-00:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>00:15-00:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>00:30-00:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>00:45-01:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>01:00-01:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>01:15-01:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>01:30-01:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>01:45-02:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>02:00-02:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>02:15-02:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>02:30-02:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>02:45-03:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>03:00-03:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>03:15-03:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>03:30-03:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>03:45-04:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>04:00-04:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>04:15-04:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>04:30-04:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>04:45-05:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>05:00-05:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>05:15-05:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>05:30-05:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>05:45-06:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>06:00-06:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>06:15-06:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>06:30-06:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>06:45-07:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>07:00-07:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>07:15-07:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>07:30-07:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>07:45-08:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>08:00-08:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>08:15-08:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>08:30-08:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>08:45-09:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>09:00-09:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>09:15-09:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>09:30-09:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>09:45-10:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>10:00-10:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>10:15-10:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>10:30-10:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>10:45-11:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>11:00-11:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>11:15-11:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>11:30-11:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>11:45-12:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>12:00-12:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>12:15-12:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>12:30-12:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>12:45-13:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>13:00-13:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>13:15-13:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>13:30-13:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>13:45-14:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>14:00-14:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>14:15-14:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>14:30-14:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>14:45-15:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>15:00-15:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>15:15-15:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>15:30-15:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>15:45-16:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>16:00-16:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>16:15-16:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>16:30-16:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>16:45-17:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>17:00-17:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>17:15-17:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>17:30-17:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>17:45-18:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>18:00-18:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>18:15-18:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>18:30-18:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>18:45-19:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>19:00-19:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>19:15-19:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>19:30-19:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>19:45-20:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>20:00-20:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>20:15-20:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>20:30-20:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>20:45-21:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>21:00-21:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>21:15-21:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>21:30-21:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>21:45-22:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>22:00-22:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>22:15-22:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>22:30-22:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>22:45-23:00</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>23:00-23:15</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>23:15-23:30</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>23:30-23:45</td>
+										<tr >
+						<td>01/04/2022</td>
+						<td>23:45-24:00</td>
+									</tbody>
+				</table>
+				
+							</div>
+		</div>
+	</main>
+	
+<script src="https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
+
+   <script src="https://code.jquery.com/jquery-3.2.1.slim.min.js" integrity="sha384-KJ3o2DKtIkvYIK3UENzmM7KCkRr/rE9/Qpg6aAZGJwFDMVNA/GpGFF93hXpG5KkN" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/popper.js@1.12.9/dist/umd/popper.min.js" integrity="sha384-ApNbgh9B+Y1QKtv3Rn7W3mgPxhU9K/ScQsAP7hUibX39j7fakFPskvXusvfa0b4Q" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@4.0.0/dist/js/bootstrap.min.js" integrity="sha384-JZR6Spejh4U02d8jOt6vLEHfe/JQGiRRSQQxSfFWpi1MquVdAyjUar5+76PVCmYl" crossorigin="anonymous"></script>
+<!--Data Table-->
+<script src="https://cdn.datatables.net/2.0.8/js/dataTables.js" ></script>
+<script src="https://cdn.datatables.net/buttons/3.0.2/js/dataTables.buttons.js" ></script>
+<script src="https://cdn.datatables.net/buttons/3.0.2/js/buttons.dataTables.js" ></script>
+<!--<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" ></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdfmake/0.2.7/pdfmake.min.js" ></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdfmake/0.2.7/pdfmake.min.js" ></script>-->
+<script src="https://cdn.datatables.net/buttons/3.0.2/js/buttons.html5.min.js" ></script>
+<!-- Latest compiled and minified JavaScript For Select -->
+<script src="https://cdn.jsdelivr.net/npm/bootstrap-select@1.13.14/dist/js/bootstrap-select.min.js"></script>
+
+<script>
+new DataTable('#example', {
+    paging: true,
+	ordering:false,
+    scrollCollapse: true,
+    scrollY: '68vh',
+	 layout: {
+        topStart: {
+            buttons: ['csvHtml5']
+        }
+    },
+	"columnDefs": [
+        {"className": "dt-center", "targets": "_all"}
+      ],
+	 lengthMenu: [96]
+});
+
+
+
+   
+
+$( document ).ready(function() {
+	// setTimeout(function() {
+		// if ($("input.allIndiaCheck").is(':checked')){
+		// $('.AreaCodebox').hide();
+		// $('.toDateBox').hide();
+		// $('select.AreaCodebox').removeAttr('required','required');
+		// $('input#toDate').removeAttr('required','required');
+		
+		
+		// }else{
+			// $('.AreaCodebox').show();
+			// $('.toDateBox').show();
+			// $('select.AreaCodebox').attr('required','required');
+			// $('input#toDate').attr('required','required');
+		
+	// }
+	// }, 300);
+	
+// $('input.allIndiaCheck').change(function()
+// {
+// if ($(this).is(':checked')) {
+   // $('.AreaCodebox').hide();
+   // $('select.AreaCodebox').removeAttr('required','required');
+   // $('input#toDate').removeAttr('required','required');
+   // $('.toDateBox').hide();
+   // $('#mySelect').selectpicker('deselectAll');
+// }else{
+	// $('.AreaCodebox').show();
+	// $('select.AreaCodebox').attr('required','required');
+	// $('input#toDate').attr('required','required');
+	// $('.toDateBox').show();
+// };
+// });	
+	
+
+
+//*****************Change function For Report Type
+//************************************************
+$('.AreaCodeboxForVol').hide(500);
+$('select#reportType').change(function(){
+	//alert($(this).val());
+	var gatValue = $(this).val();
+	if(gatValue==1){
+	   $('.AreaCodeboxForVol').hide(500);
+	   $('select#mySelect1').removeAttr('required','required');
+	   $('#mySelect1').selectpicker('deselectAll');
+	   //FOr shoe State Select Box
+	   $('.AreaCodebox').show(500);
+	   $('select#mySelect').attr('required','required');
+	}else{
+		$('.AreaCodebox').hide(500);
+	   $('select#mySelect').removeAttr('required','required');
+	   $('#mySelect').selectpicker('deselectAll');
+	   // For Show Area Select Box
+	   $('.AreaCodeboxForVol').show(500);
+	   $('select#mySelect1').attr('required','required');
+	}
+
+});	
+
+
+});
+$('#mySelect').selectpicker('val',["Telangana"]);
+$('select#mySelect').attr('required','required');
+function checkMaxDate(){
+		let date1 = new Date($('#fromDate').val());
+		let date2 = new Date($('#toDate').val());
+		console.log(date2);
+
+		// Calculating the time difference
+		// of two dates
+		let Difference_In_Time =
+			date2.getTime() - date1.getTime();
+
+		// Calculating the no. of days between
+		// two dates
+		let Difference_In_Days =
+			Math.round
+				(Difference_In_Time / (1000 * 3600 * 24));
+
+		// To display the final no. of days (result)
+		if(Difference_In_Days > 31){
+			alert("You can not get more than 31 days data in single request.");
+			
+			$('#submit_btn').attr('disabled','disabled');
+		}else{
+			$('#submit_btn').removeAttr('disabled');
+		}
+		// console.log
+			// ("Total number of days between dates:\n" +
+				// date1.toDateString() + " and " +
+				// date2.toDateString() +
+				// " is: " + Difference_In_Days + " days");
+		}
+</script>
+  </body>
+</html>
